@@ -139,6 +139,36 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 - 超过 `transcriptMaxChars` 时保留开头 25% 和结尾 75%，中间标注省略；
 - 文件里可能含命令输出、文件内容等敏感信息，交接目录应按项目需要清理或加入 `.gitignore`。
 
+### 跨 Session 任务链
+
+任务明确需要跨多个 Session 延续时，在首次调用 `session_handoff` 时额外传入：
+
+```json
+{
+  "summary": "第一阶段已完成，当前状态和约束……",
+  "nextPrompt": "从下一项待办继续，并验证结果。",
+  "multiSessionTask": { "title": "跨阶段升级任务" }
+}
+```
+
+`title` 去除首尾空白后须为 1–160 个字符。后续新 Session 再次交接时省略 `multiSessionTask`，插件会根据 Session ID 自动找到所属任务链，并按顺序追加记录。普通交接省略此字段时仍使用原有目录和文件名。
+
+每条任务链独立保存在配置的 `handoffDir` 下：
+
+```text
+.dsh/handoffs/chains/<chain-id>/
+├── chain.json
+├── index.md
+├── 0001-handoff.md
+├── 0001-transcript.md
+├── 0002-handoff.md
+└── 0002-transcript.md
+```
+
+`chain.json` 保存链元数据和各轮记录，`index.md` 按编号列出来源 Session、新 Session、上一轮编号以及交接文档和转录路径；`chains/sessions/` 下保存按 Session ID 哈希命名的关联文件，供后续交接自动识别任务链。这些文件须一起保留；自动续接要求继续使用同一工作目录和 `handoffDir`。
+
+新会话提示会声明这是跨 Session 任务、当前轮次、索引位置和上一轮文件路径。它先读本轮 handoff，再按需通过索引找到更早的记录；不自动 `@` 引用旧会话，也不把所有历史转录全文放入上下文。关闭 `transcript` 或转录写入失败时仍保留交接链，索引会标明未生成转录。
+
 ### 子智能体交接
 
 交接时 Host 会调用 `subagents.listDescendants(sessionId)`，取这个会话名下的子智能体会话：

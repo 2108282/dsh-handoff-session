@@ -447,6 +447,53 @@ assert.equal(nestedCwd.status, 'created')
 assert.match(nestedCwd.message, /subdirectory/)
 workspaces.pop()
 
+// Explicitly declared cross-Session work gets its own ordered directory. The
+// successor Session is recognized from its persisted session-id link, without
+// repeating multiSessionTask or using an @ reference.
+subagentAvailable = false
+const chainSource = { ...session, id: 'multi-session-start' }
+const firstChainHop = await tool.execute(
+  {
+    summary: 'Phase one is complete.',
+    nextPrompt: 'Continue with phase two.',
+    multiSessionTask: { title: '跨阶段升级任务' },
+  },
+  { agent: { session: chainSource }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(firstChainHop.status, 'created')
+assert.equal(firstChainHop.continuity.sequence, 1)
+assert.ok(firstChainHop.handoffPath.endsWith(join('chains', firstChainHop.continuity.id, '0001-handoff.md')))
+assert.match(promptedRequest.content[0].text, /跨 Session 任务/)
+assert.match(promptedRequest.content[0].text, /第 0001 轮/)
+assert.ok(promptedRequest.content[0].text.includes(firstChainHop.continuity.indexPath))
+assert.equal(promptedRequest.content[0].text.includes('@['), false, 'cross-Session continuity uses paths, not @ references')
+
+const secondChainSource = { ...session, id: firstChainHop.newSessionId }
+const secondChainHop = await tool.execute(
+  { summary: 'Phase two is in progress.', nextPrompt: 'Continue with phase three.' },
+  { agent: { session: secondChainSource }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(secondChainHop.status, 'created')
+assert.equal(secondChainHop.continuity.id, firstChainHop.continuity.id)
+assert.equal(secondChainHop.continuity.sequence, 2)
+assert.ok(secondChainHop.handoffPath.endsWith('0002-handoff.md'))
+const chainIndex = await readFile(secondChainHop.continuity.indexPath, 'utf8')
+assert.match(chainIndex, /跨阶段升级任务/)
+assert.match(chainIndex, /0001-handoff/)
+assert.match(chainIndex, /0001-transcript/)
+assert.match(chainIndex, /0002-handoff/)
+assert.ok(promptedRequest.content[0].text.includes(firstChainHop.transcriptPath))
+assert.match(promptedRequest.content[0].text, /上一轮交接文档/)
+assert.match(promptedRequest.content[0].text, /上一轮转录/)
+assert.equal(promptedRequest.content[0].text.includes('@['), false)
+const repeatedChainHop = await tool.execute(
+  { summary: 'retry', nextPrompt: 'retry' },
+  { agent: { session: secondChainSource }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(repeatedChainHop.status, 'reused', 'a repeated handoff in one linked Session remains idempotent')
+assert.equal(repeatedChainHop.continuity.sequence, 2)
+subagentAvailable = true
+
 // Compatibility: a DSH build that exposes only the hard requirements (tools +
 // systemPrompt) must still activate. Missing optional services produce warnings,
 // and the tool fails with a clear message instead of crashing the Host.
