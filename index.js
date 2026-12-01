@@ -18,9 +18,12 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
+import Schema from '@deepseek-ai/schemastery'
 
 const PROJECTION_KEY = 'sessionHandoffPressure'
 const TOOL_NAME = 'session_handoff'
+/** Upper bound for a custom handoff instruction, in characters. */
+const HANDOFF_PROMPT_MAX = 4000
 
 const DEFAULTS = Object.freeze({
   turnsWatch: 10,
@@ -50,10 +53,48 @@ const DEFAULTS = Object.freeze({
   subagentChars: 900,
 })
 
-const SUBAGENT_MODES = new Set(['off', 'keep', 'interrupt'])
+const countField = (value, description) => Schema.number()
+  .min(0)
+  .max(Number.MAX_SAFE_INTEGER)
+  .step(1)
+  .default(value)
+  .description(description)
 
-/** Upper bound for a custom handoff instruction, in characters. */
-const HANDOFF_PROMPT_MAX = 4000
+const ratioField = (value, description) => Schema.number()
+  .min(0)
+  .max(1)
+  .step(0.01)
+  .default(value)
+  .description(description)
+  .volatile()
+
+/** The three pressure thresholds for each metric are editable in DSH Settings. */
+export const Config = Schema.object({
+  turnsWatch: countField(DEFAULTS.turnsWatch, 'Turn count at which the session first shows a watch status.').volatile(),
+  turnsSoft: countField(DEFAULTS.turnsSoft, 'Turn count at which handoff is recommended; keep this at or above turnsWatch.').volatile(),
+  turnsUrgent: countField(DEFAULTS.turnsUrgent, 'Turn count at which handoff becomes urgent; keep this at or above turnsSoft.').volatile(),
+  stepsWatch: countField(DEFAULTS.stepsWatch, 'Cumulative step count at which the session first shows a watch status.').volatile(),
+  stepsSoft: countField(DEFAULTS.stepsSoft, 'Cumulative step count at which handoff is recommended; keep this at or above stepsWatch.').volatile(),
+  stepsUrgent: countField(DEFAULTS.stepsUrgent, 'Cumulative step count at which handoff becomes urgent; keep this at or above stepsSoft.').volatile(),
+  contextWatch: ratioField(DEFAULTS.contextWatch, 'Context-window usage ratio for watch status, from 0 to 1 (0.40 = 40%).'),
+  contextSoft: ratioField(DEFAULTS.contextSoft, 'Context-window usage ratio for recommended handoff, from 0 to 1; keep this at or above contextWatch.'),
+  contextUrgent: ratioField(DEFAULTS.contextUrgent, 'Context-window usage ratio for urgent handoff, from 0 to 1; keep this at or above contextSoft.'),
+  handoffDir: Schema.string().default(DEFAULTS.handoffDir),
+  language: Schema.string().default(DEFAULTS.language),
+  handoffPrompt: Schema.string().max(HANDOFF_PROMPT_MAX).role('textarea').default(DEFAULTS.handoffPrompt),
+  concludeTurn: Schema.boolean().default(DEFAULTS.concludeTurn),
+  autoOpenNewSession: Schema.boolean().default(DEFAULTS.autoOpenNewSession),
+  transcript: Schema.boolean().default(DEFAULTS.transcript),
+  transcriptMaxChars: Schema.number().min(10000).max(2000000).step(1).default(DEFAULTS.transcriptMaxChars),
+  transcriptReasoning: Schema.boolean().default(DEFAULTS.transcriptReasoning),
+  transcriptToolOutput: Schema.boolean().default(DEFAULTS.transcriptToolOutput),
+  subagents: Schema.union([Schema.const('off'), Schema.const('keep'), Schema.const('interrupt')]).default(DEFAULTS.subagents),
+  subagentTakeover: Schema.boolean().default(DEFAULTS.subagentTakeover),
+  subagentMaxItems: Schema.number().min(0).max(50).step(1).default(DEFAULTS.subagentMaxItems),
+  subagentChars: Schema.number().min(200).max(8000).step(1).default(DEFAULTS.subagentChars),
+})
+
+const SUBAGENT_MODES = new Set(['off', 'keep', 'interrupt'])
 
 const LEVEL_RANK = { low: 0, watch: 1, recommended: 2, urgent: 3 }
 
@@ -159,9 +200,19 @@ function clamp(value, minimum, maximum) {
   return Math.min(maximum, Math.max(minimum, value))
 }
 
-/** Normalize the bundle config once; patch rows may be partial or absent. */
+/** Normalize the bundle config on read; volatile fields are unwrapped for current values. */
 function normalizeConfig(raw) {
-  const input = raw !== null && typeof raw === 'object' ? raw : {}
+  const source = raw !== null && typeof raw === 'object' ? raw : {}
+  const input = Object.fromEntries(Object.entries(source).map(([key, value]) => {
+    if (value !== null && typeof value === 'object' && typeof value.get === 'function') {
+      try {
+        return [key, value.get()]
+      } catch {
+        return [key, undefined]
+      }
+    }
+    return [key, value]
+  }))
   const turnsWatch = Math.max(0, finite(input.turnsWatch, DEFAULTS.turnsWatch))
   const turnsSoft = Math.max(turnsWatch, finite(input.turnsSoft, DEFAULTS.turnsSoft))
   const turnsUrgent = Math.max(turnsSoft, finite(input.turnsUrgent, DEFAULTS.turnsUrgent))
@@ -1504,7 +1555,7 @@ async function listAgentPresets(ctx) {
 }
 
 /** Register the pressure projection. */
-function registerProjection(ctx, config, getPresets) {
+function registerProjection(ctx, getConfig, getPresets) {
   const projections = serviceOf(ctx, 'sessionProjections')
   if (projections === undefined || typeof projections.register !== 'function') {
     ctx.logger?.warn?.('session-handoff: this DSH build exposes no sessionProjections service; pressure metrics and the panel status stay empty until it returns')
@@ -1517,6 +1568,7 @@ function registerProjection(ctx, config, getPresets) {
     wire: {
       viewSchema: { parse: (value) => value },
       view: (state) => {
+        const config = getConfig()
         const assessment = assess(state, config)
         return {
           turn: state.turn,
@@ -1643,7 +1695,8 @@ export const inject = ['tools', 'systemPrompt']
 
 /** Activate the bundle. */
 export function apply(ctx, rawConfig) {
-  const config = normalizeConfig(rawConfig)
+  const getConfig = () => normalizeConfig(rawConfig)
+  const config = getConfig()
   const completed = new Map()
   const inFlight = new Map()
   let presets = []
@@ -1679,11 +1732,11 @@ export function apply(ctx, rawConfig) {
       }
     }
 
-    install('the pressure projection', () => registerProjection(ctx, config, () => presets))
+    install('the pressure projection', () => registerProjection(ctx, getConfig, () => presets))
     install('the Session policy section', () => ctx.systemPrompt.section({
       name: 'session-handoff-policy',
       order: 650,
-      text: policyText(config),
+      text: () => policyText(getConfig()),
     }))
     install('the pressure context block', () => ctx.systemPrompt.context({
       name: 'session-handoff-pressure',
@@ -1700,7 +1753,8 @@ export function apply(ctx, rawConfig) {
           return ''
         }
         if (state === undefined) return ''
-        return pressureText(state, assess(state, config), config)
+        const currentConfig = getConfig()
+        return pressureText(state, assess(state, currentConfig), currentConfig)
       },
     }))
     install('the session_handoff tool', () => ctx.tools.register(createTool(ctx, config, completed, inFlight)))

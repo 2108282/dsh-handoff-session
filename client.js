@@ -48,6 +48,24 @@ window.__ModuleLoader__.load({
         context: '上下文',
         turns: '轮数',
         steps: '步数',
+        thresholdSettingsTitle: '自动交接阈值',
+        thresholdSettingsIntro: '在插件管理页保存这些阈值后，后续会话压力评估和提示会立即使用新值。上下文按百分比填写。',
+        thresholdTurns: '轮数阈值',
+        thresholdSteps: '累计步数阈值',
+        thresholdContext: '上下文占用阈值',
+        thresholdWatch: '留意',
+        thresholdSoft: '建议交接',
+        thresholdUrgent: '紧急交接',
+        thresholdOrderHint: '每组需满足：留意 ≤ 建议交接 ≤ 紧急交接；低于前一档的值会按前一档生效。',
+        thresholdOrderError: '请按“留意 ≤ 建议交接 ≤ 紧急交接”调整这一组阈值。',
+        thresholdValueError: '轮数和步数需为非负整数；上下文需为 0–100 的整数百分比。',
+        thresholdSave: '保存阈值',
+        thresholdSaving: '保存中…',
+        thresholdSaved: '阈值已保存，后续压力评估将使用新值。',
+        thresholdSaveFailed: '设置未能保存，请确认当前配置可写后重试。',
+        thresholdReadOnly: '当前部署的插件配置为只读。',
+        thresholdUnavailable: '当前无法读取此插件的配置。',
+        thresholdSettingsHint: '阈值可在插件管理页的「会话交接」配置中调整。',
         mode: '下个会话模式',
         modeInherit: '继承当前模式',
         modeHint: '新会话用这个模式启动',
@@ -98,6 +116,24 @@ window.__ModuleLoader__.load({
         context: 'Context',
         turns: 'Turns',
         steps: 'Steps',
+        thresholdSettingsTitle: 'Automatic handoff thresholds',
+        thresholdSettingsIntro: 'After saving in Plugin Manager, later pressure checks and prompts use these values. Enter context thresholds as percentages.',
+        thresholdTurns: 'Turn thresholds',
+        thresholdSteps: 'Cumulative step thresholds',
+        thresholdContext: 'Context usage thresholds',
+        thresholdWatch: 'Watch',
+        thresholdSoft: 'Handoff recommended',
+        thresholdUrgent: 'Urgent handoff',
+        thresholdOrderHint: 'Keep each group ordered: Watch ≤ Handoff recommended ≤ Urgent handoff. Values below the previous level take effect as the previous level.',
+        thresholdOrderError: 'Keep this group ordered: Watch ≤ Handoff recommended ≤ Urgent handoff.',
+        thresholdValueError: 'Turns and steps must be non-negative whole numbers; context must be an integer percentage from 0 to 100.',
+        thresholdSave: 'Save thresholds',
+        thresholdSaving: 'Saving…',
+        thresholdSaved: 'Thresholds saved. Later pressure checks will use these values.',
+        thresholdSaveFailed: 'Settings were not saved. Check that this deployment allows configuration writes and try again.',
+        thresholdReadOnly: 'Plugin configuration is read-only in this deployment.',
+        thresholdUnavailable: 'Plugin configuration is not available.',
+        thresholdSettingsHint: 'Adjust these thresholds in Plugin Manager → Session Handoff.',
         mode: 'Next session mode',
         modeInherit: 'Inherit current mode',
         modeHint: 'The fresh session starts with this mode',
@@ -149,9 +185,179 @@ window.__ModuleLoader__.load({
 
     const LEVEL_RANK = { low: 0, watch: 1, recommended: 2, urgent: 3 }
 
+    const DEFAULT_THRESHOLDS = {
+      turnsWatch: 10, turnsSoft: 20, turnsUrgent: 30,
+      stepsWatch: 250, stepsSoft: 500, stepsUrgent: 900,
+      contextWatch: 0.4, contextSoft: 0.6, contextUrgent: 0.85,
+    }
+    const THRESHOLD_GROUPS = [
+      { id: 'turns', label: 'thresholdTurns', fields: ['turnsWatch', 'turnsSoft', 'turnsUrgent'], percent: false },
+      { id: 'steps', label: 'thresholdSteps', fields: ['stepsWatch', 'stepsSoft', 'stepsUrgent'], percent: false },
+      { id: 'context', label: 'thresholdContext', fields: ['contextWatch', 'contextSoft', 'contextUrgent'], percent: true },
+    ]
+    const THRESHOLD_LEVELS = ['thresholdWatch', 'thresholdSoft', 'thresholdUrgent']
+
+    function thresholdDraft(values) {
+      return Object.fromEntries(Object.entries(DEFAULT_THRESHOLDS).map(([key, fallback]) => {
+        const raw = values?.[key]
+        const value = typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback
+        return [key, String(key.startsWith('context') ? Math.round(value * 100) : value)]
+      }))
+    }
+
+    function parseThresholdDraft(draft) {
+      const parsed = {}
+      for (const group of THRESHOLD_GROUPS) {
+        const values = []
+        for (const field of group.fields) {
+          const text = String(draft?.[field] ?? '').trim()
+          if (!/^\d+$/u.test(text)) return { error: 'thresholdValueError' }
+          const value = Number(text)
+          if (!Number.isSafeInteger(value) || group.percent && value > 100) return { error: 'thresholdValueError' }
+          values.push(value)
+          parsed[field] = group.percent ? value / 100 : value
+        }
+        if (values[0] > values[1] || values[1] > values[2]) return { error: 'thresholdOrderError' }
+      }
+      return { values: parsed }
+    }
+
+    function ThresholdSettings({ form, t }) {
+      const accepted = form?.state
+      const acceptedValues = accepted?.value ?? DEFAULT_THRESHOLDS
+      const [draft, setDraft] = React.useState(() => thresholdDraft(acceptedValues))
+      const [saving, setSaving] = React.useState(false)
+      const [saveMessage, setSaveMessage] = React.useState(undefined)
+      React.useEffect(() => {
+        if (accepted?.status === 'ready') setDraft(thresholdDraft(accepted.value))
+      }, [accepted?.revision, accepted?.status])
+
+      if (accepted?.status !== 'ready' || form === undefined) {
+        return h('div', { className: 'dsh-handoff-config' },
+          h('style', null, styles),
+          h('p', { role: 'status' }, t('thresholdUnavailable')))
+      }
+      const parsed = parseThresholdDraft(draft)
+      const dirty = Object.keys(DEFAULT_THRESHOLDS).some((field) => draft[field] !== thresholdDraft(acceptedValues)[field])
+      const disabled = !accepted.writable || saving
+      const save = async () => {
+        if (parsed.values === undefined || !dirty || disabled) return
+        setSaving(true)
+        setSaveMessage(undefined)
+        try {
+          const operations = Object.entries(parsed.values).map(([field, value]) => ({ op: 'set', path: [field], value }))
+          const saved = await form.mutate(operations, accepted.revision)
+          setSaveMessage(saved ? 'thresholdSaved' : 'thresholdSaveFailed')
+        } catch {
+          setSaveMessage('thresholdSaveFailed')
+        } finally {
+          setSaving(false)
+        }
+      }
+
+      return h(
+        'section',
+        { className: 'dsh-handoff-config', 'aria-label': t('thresholdSettingsTitle') },
+        h('style', null, styles),
+        h('h2', { className: 'dsh-handoff-config-title' }, t('thresholdSettingsTitle')),
+        h('p', { className: 'dsh-handoff-config-note' }, t('thresholdSettingsIntro')),
+        !accepted.writable && h('p', { className: 'dsh-handoff-config-message', role: 'status' }, t('thresholdReadOnly')),
+        ...THRESHOLD_GROUPS.map((group) => h(
+          'fieldset',
+          { className: 'dsh-handoff-config-group', key: group.id },
+          h('legend', null, t(group.label)),
+          h('div', { className: 'dsh-handoff-config-grid' }, ...group.fields.map((field, index) => {
+            const id = `dsh-handoff-${field}`
+            return h(
+              'label',
+              { className: 'dsh-handoff-config-field', htmlFor: id, key: field },
+              h('span', null, t(THRESHOLD_LEVELS[index])),
+              h('input', {
+                id,
+                type: 'number',
+                min: 0,
+                max: group.percent ? 100 : Number.MAX_SAFE_INTEGER,
+                step: 1,
+                value: draft[field],
+                disabled,
+                'aria-invalid': parsed.error !== undefined || undefined,
+                onChange: (event) => {
+                  setSaveMessage(undefined)
+                  setDraft((current) => ({ ...current, [field]: event.target.value }))
+                },
+              }),
+              group.percent && h('span', { className: 'dsh-handoff-config-unit', 'aria-hidden': 'true' }, '%'),
+            )
+          })),
+        )),
+        h('p', {
+          className: parsed.error === undefined ? 'dsh-handoff-config-note' : 'dsh-handoff-config-message',
+          role: parsed.error === undefined ? undefined : 'alert',
+        }, parsed.error === undefined ? t('thresholdOrderHint') : t(parsed.error)),
+        saveMessage && h('p', {
+          className: saveMessage === 'thresholdSaved' ? 'dsh-handoff-config-note' : 'dsh-handoff-config-message',
+          role: saveMessage === 'thresholdSaved' ? 'status' : 'alert',
+        }, t(saveMessage)),
+        h('button', {
+          type: 'button',
+          className: 'dsh-handoff-config-save',
+          disabled: disabled || !dirty || parsed.error !== undefined,
+          onClick: save,
+        }, saving ? t('thresholdSaving') : t('thresholdSave')),
+      )
+    }
+
     // Module-level so returning to the old Session does not bounce the user
     // into the new one again (the component remounts when the view changes).
     const autoOpenedSessions = new Set()
+    const pendingAutoOpens = new Map()
+    const AUTO_OPEN_RETRY_DELAYS = [350, 700, 1400, 2800]
+
+    function cancelAutoOpen(key) {
+      const task = pendingAutoOpens.get(key)
+      if (task === undefined) return
+      task.cancelled = true
+      clearTimeout(task.timer)
+      pendingAutoOpens.delete(key)
+    }
+
+    function queueAutoOpen(sessionId, key, getUiWorkspace, getSessions) {
+      if (autoOpenedSessions.has(key) || pendingAutoOpens.has(key)) return
+      const task = { cancelled: false, timer: undefined }
+      pendingAutoOpens.set(key, task)
+      const schedule = (attempt) => {
+        const delay = AUTO_OPEN_RETRY_DELAYS[attempt]
+        if (task.cancelled || autoOpenedSessions.has(key) || delay === undefined) {
+          if (pendingAutoOpens.get(key) === task) pendingAutoOpens.delete(key)
+          return
+        }
+        task.timer = setTimeout(async () => {
+          if (task.cancelled || autoOpenedSessions.has(key)) return
+
+          let api
+          try {
+            api = getUiWorkspace?.()
+          } catch {}
+          if (typeof api?.openSession === 'function') {
+            try {
+              api.openSession(sessionId)
+              autoOpenedSessions.add(key)
+              if (pendingAutoOpens.get(key) === task) pendingAutoOpens.delete(key)
+              return
+            } catch {
+              // Session creation and Client catalogue publication can race. A
+              // fresh list lets the next attempt resolve the new Session id.
+              try {
+                await getSessions?.()?.refresh?.()
+              } catch {}
+            }
+          }
+
+          schedule(attempt + 1)
+        }, delay)
+      }
+      schedule(0)
+    }
 
     // The customised "hand off now" instruction is a Client-side preference, so
     // it lives in this browser rather than in the Host config. A Host config
@@ -273,6 +479,7 @@ window.__ModuleLoader__.load({
       const [draftPrompt, setDraftPrompt] = React.useState('')
       const [customPrompt, setCustomPrompt] = React.useState(readStoredPrompt())
       const rootRef = React.useRef(null)
+      const observedHandoff = React.useRef({ sessionId, active: false })
 
       React.useEffect(() => {
         if (!open) return undefined
@@ -298,37 +505,21 @@ window.__ModuleLoader__.load({
       }, [editing, open])
 
       React.useEffect(() => {
+        if (observedHandoff.current.sessionId !== sessionId) {
+          observedHandoff.current = { sessionId, active: false }
+        }
+        if (view?.handoffPending === true || sent) observedHandoff.current.active = true
         const id = view?.newSessionId
         if (typeof id !== 'string' || id === '') return undefined
         if (view?.autoOpenNewSession === false) return undefined
-        const api = getUiWorkspace?.()
-        if (typeof api?.openSession !== 'function') return undefined
+        // Loading a completed historical Session must not trigger navigation.
+        if (!observedHandoff.current.active || view?.handoffSucceeded !== true) return undefined
         const key = `${String(sessionId)}:${id}`
-        if (autoOpenedSessions.has(key)) return undefined
-        // Do not add the key until the navigation actually fires: a re-render
-        // during these 350 ms must not burn the one-shot guard.
-        // Deliberately no cleanup — the navigation is still wanted if the strip
-        // unmounts while the old turn is concluding.
-        setTimeout(() => {
-          if (autoOpenedSessions.has(key)) return
-          try {
-            api.openSession(id)
-            autoOpenedSessions.add(key)
-          } catch {
-            // The new Session may not be in the Client's list yet; refresh once
-            // and retry. openSession is synchronous, so a throw here means the
-            // navigation was refused rather than merely slow.
-            Promise.resolve(getSessions?.()?.refresh?.())
-              .then(() => {
-                if (autoOpenedSessions.has(key)) return
-                api.openSession(id)
-                autoOpenedSessions.add(key)
-              })
-              .catch(() => {})
-          }
-        }, 350)
-        return undefined
-      }, [getSessions, getUiWorkspace, sessionId, view?.newSessionId, view?.autoOpenNewSession])
+        queueAutoOpen(id, key, getUiWorkspace, getSessions)
+        // A later navigation supersedes this one, including an in-flight
+        // catalogue refresh. Never pull the user back after leaving the strip.
+        return () => cancelAutoOpen(key)
+      }, [getSessions, getUiWorkspace, sessionId, sent, view?.handoffPending, view?.handoffSucceeded, view?.newSessionId, view?.autoOpenNewSession])
 
       React.useEffect(() => {
         if (!sent || view?.handoffPending === true || view?.handoffSucceeded === true) return undefined
@@ -410,14 +601,15 @@ window.__ModuleLoader__.load({
         if (typeof id !== 'string' || id === '') return
         const api = getUiWorkspace?.()
         if (typeof api?.openSession !== 'function') return
+        const key = `${String(sessionId)}:${id}`
         try {
           api.openSession(id)
+          autoOpenedSessions.add(key)
+          cancelAutoOpen(key)
         } catch {
-          Promise.resolve(getSessions?.()?.refresh?.())
-            .then(() => api.openSession(id))
-            .catch(() => {})
+          queueAutoOpen(id, key, getUiWorkspace, getSessions)
         }
-      }, [getSessions, getUiWorkspace, view?.newSessionId])
+      }, [getSessions, getUiWorkspace, sessionId, view?.newSessionId])
 
       if (view === undefined || view === null) {
         return h(
@@ -484,6 +676,7 @@ window.__ModuleLoader__.load({
                 h(MetricBar, { key: metric.id, id: metric.id, metric, view, t }),
               ),
             ),
+            h('p', { className: 'dsh-handoff-note' }, t('thresholdSettingsHint')),
             presets.length > 0 &&
               h(
                 'div',
@@ -900,6 +1093,57 @@ window.__ModuleLoader__.load({
         font-size: 10px;
         line-height: 1.5;
       }
+      .dsh-handoff-config {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        color: var(--dsw-alias-label-primary, #1a1a1a);
+      }
+      .dsh-handoff-config-title { margin: 0; font-size: 16px; font-weight: 600; }
+      .dsh-handoff-config-note,
+      .dsh-handoff-config-message { margin: 0; color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65)); font-size: 12px; line-height: 1.5; }
+      .dsh-handoff-config-message { color: var(--dsw-alias-state-error-primary, #dc2626); }
+      .dsh-handoff-config-group {
+        min-width: 0;
+        margin: 0;
+        padding: 12px;
+        border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.12));
+        border-radius: 10px;
+      }
+      .dsh-handoff-config-group legend { padding: 0 4px; font-size: 13px; font-weight: 600; }
+      .dsh-handoff-config-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+      .dsh-handoff-config-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65)); font-size: 11px; }
+      .dsh-handoff-config-field input {
+        box-sizing: border-box;
+        width: 100%;
+        min-height: 32px;
+        padding: 4px 8px;
+        border: 1px solid var(--dsw-alias-border-l1, rgba(0,0,0,.16));
+        border-radius: 7px;
+        background: var(--dsw-alias-bg-layer-1, #fff);
+        color: var(--dsw-alias-label-primary, #1a1a1a);
+        font: inherit;
+        font-size: 13px;
+      }
+      .dsh-handoff-config-field input:focus-visible { outline: 2px solid var(--dsw-static-blue-500, #2563eb); outline-offset: 1px; }
+      .dsh-handoff-config-field input:disabled { opacity: .6; }
+      .dsh-handoff-config-unit { margin-top: -29px; margin-inline-start: auto; padding-inline-end: 8px; pointer-events: none; }
+      .dsh-handoff-config-save {
+        align-self: flex-start;
+        min-height: 32px;
+        padding: 0 14px;
+        border: 0;
+        border-radius: 8px;
+        background: var(--dsw-static-blue-500, #2563eb);
+        color: #fff;
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .dsh-handoff-config-save:disabled { opacity: .5; cursor: default; }
+      @media (max-width: 520px) {
+        .dsh-handoff-config-grid { grid-template-columns: 1fr; }
+      }
     `
 
     return {
@@ -909,6 +1153,8 @@ window.__ModuleLoader__.load({
       inject: ['slots'],
       apply(ctx) {
         const locale = serviceOf(ctx, 'locale')
+        const getUiWorkspace = () => serviceOf(ctx, 'uiWorkspace')
+        const getSessions = () => serviceOf(ctx, 'sessions')
         const translate = locale?.bind?.('session-handoff')
         const t = (key) => {
           if (typeof translate === 'function') {
@@ -937,6 +1183,10 @@ window.__ModuleLoader__.load({
           }
         }, 'session-handoff ui strings')
 
+        ctx.effect(() => () => {
+          for (const key of pendingAutoOpens.keys()) cancelAutoOpen(key)
+        }, 'session-handoff pending navigation')
+
         try {
           ctx.slots.inject('conversation.composer.dock', () =>
             ctx.slots.register(
@@ -949,13 +1199,30 @@ window.__ModuleLoader__.load({
                 h(HandoffStrip, {
                   ...props,
                   t,
-                  getUiWorkspace: () => serviceOf(ctx, 'uiWorkspace'),
-                  getSessions: () => serviceOf(ctx, 'sessions'),
+                  getUiWorkspace,
+                  getSessions,
                 }),
             ),
           )
         } catch (error) {
           ctx.logger?.warn?.(`session-handoff ui: composer dock unavailable (${String(error)}); the strip stays hidden`)
+        }
+
+        try {
+          ctx.slots.inject('plugins.row.config', () =>
+            ctx.slots.register(
+              {
+                name: 'plugins.row.config',
+                key: 'dsh-handoff-session#session-handoff',
+                locale: 'session-handoff',
+              },
+              (props) => props.view === 'summary'
+                ? t('thresholdSettingsTitle')
+                : h(ThresholdSettings, { ...props, t }),
+            ),
+          )
+        } catch (error) {
+          ctx.logger?.warn?.(`session-handoff ui: plugin configuration page unavailable (${String(error)})`)
         }
       },
     }

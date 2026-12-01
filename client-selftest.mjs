@@ -17,6 +17,7 @@ const source = readFileSync(join(here, 'client.js'), 'utf8')
 let loaded
 const stateQueue = []
 const store = new Map()
+const effectQueue = []
 globalThis.localStorage = {
   getItem(key) {
     return store.has(key) ? store.get(key) : null
@@ -43,9 +44,11 @@ const React = {
   },
   useState(initial) {
     const forced = stateQueue.shift()
-    return [forced === undefined ? initial : forced, () => {}]
+    return [forced === undefined ? (typeof initial === 'function' ? initial() : initial) : forced, () => {}]
   },
-  useEffect() {},
+  useEffect(effect) {
+    effectQueue.push(effect)
+  },
   useRef(value) {
     return { current: value }
   },
@@ -79,6 +82,9 @@ if (!Array.isArray(moduleFace.inject) || !moduleFace.inject.includes('slots')) {
 }
 
 let registration
+let configRegistration
+let uiWorkspaceService
+const sessionsService = { async refresh() {} }
 const disposed = []
 const ctx = {
   logger: { warn() {}, error() {} },
@@ -92,13 +98,20 @@ const ctx = {
   },
   slots: {
     inject(name, factory) {
-      if (name !== 'conversation.composer.dock') throw new Error(`unexpected slot: ${name}`)
+      if (name !== 'conversation.composer.dock' && name !== 'plugins.row.config') throw new Error(`unexpected slot: ${name}`)
       factory()
     },
     register(options, component) {
-      registration = { options, component }
+      const entry = { options, component }
+      if (options.name === 'conversation.composer.dock') registration = entry
+      else if (options.name === 'plugins.row.config') configRegistration = entry
       return () => {}
     },
+  },
+  get(name) {
+    if (name === 'uiWorkspace') return uiWorkspaceService
+    if (name === 'sessions') return sessionsService
+    return ctx[name]
   },
 }
 
@@ -109,6 +122,8 @@ if (registration.options.id !== 'session-handoff') throw new Error('unexpected s
 if (registration.options.name !== 'conversation.composer.dock') throw new Error('unexpected slot name')
 if (registration.options.order !== 2) throw new Error('unexpected slot order')
 if (typeof registration.component !== 'function') throw new Error('slot component is not a function')
+if (configRegistration?.options.key !== 'dsh-handoff-session#session-handoff') throw new Error('threshold form must register for the Host row that owns its form')
+if (typeof configRegistration.component !== 'function') throw new Error('threshold form component is not registered')
 
 const view = {
   turn: 21,
@@ -267,6 +282,125 @@ if (typeof configDraft !== 'string' || !configDraft.startsWith('CFG 62% / 21')) 
   throw new Error(`configured prompt was not used: ${String(configDraft)}`)
 }
 
+// Auto-open re-reads the optional Client service for bounded retries. This
+// covers the handoff result arriving before uiWorkspace is ready, the race that
+// previously caused the one-shot effect to silently give up.
+{
+  const originalSetTimeout = globalThis.setTimeout
+  const originalClearTimeout = globalThis.clearTimeout
+  const originalRefresh = sessionsService.refresh
+  const timers = []
+  const opened = []
+  uiWorkspaceService = undefined
+  globalThis.setTimeout = (callback, delay) => {
+    const timer = { callback, delay, cancelled: false }
+    timers.push(timer)
+    return timer
+  }
+  globalThis.clearTimeout = (timer) => { if (timer) timer.cancelled = true }
+  try {
+    effectQueue.length = 0
+    render({ useProjection: () => ({ ...view, handoffSucceeded: true, newSessionId: 'historical-handoff' }) })
+    effectQueue[1]()
+    if (timers.length !== 0) throw new Error('viewing a historical handoff must not automatically navigate away')
+
+    effectQueue.length = 0
+    stateQueue.push(false, true)
+    render({
+      useProjection: () => ({ ...view, handoffSucceeded: true, newSessionId: 'new-session-auto', autoOpenNewSession: true }),
+      getUiWorkspace: () => uiWorkspaceService,
+      getSessions: () => ({ async refresh() {} }),
+    })
+    const autoOpenEffect = effectQueue[1]
+    if (typeof autoOpenEffect !== 'function') throw new Error('auto-open effect was not registered')
+    autoOpenEffect()
+    if (timers[0]?.delay !== 350) throw new Error('auto-open must preserve the initial settle delay')
+    await timers[0].callback()
+    if (timers[1]?.delay !== 700) throw new Error('auto-open must retry after the navigation service is unavailable')
+    uiWorkspaceService = { openSession: (id) => opened.push(id) }
+    await timers[1].callback()
+    if (opened.length !== 1 || opened[0] !== 'new-session-auto') {
+      throw new Error(`auto-open retry did not switch to the new session: ${JSON.stringify(opened)}`)
+    }
+
+    effectQueue.length = 0
+    render({
+      useProjection: () => ({ ...view, handoffSucceeded: true, newSessionId: 'new-session-auto', autoOpenNewSession: true }),
+      getUiWorkspace: () => uiWorkspaceService,
+      getSessions: () => sessionsService,
+    })
+    effectQueue[1]()
+    if (timers.length !== 2) throw new Error('a completed auto-open must not be scheduled twice')
+
+    // The new session can be missing from the catalogue on the first attempt.
+    let attempts = 0
+    let refreshed = 0
+    sessionsService.refresh = async () => { refreshed += 1 }
+    uiWorkspaceService = {
+      openSession(id) {
+        attempts += 1
+        if (attempts === 1) throw new Error('session catalogue is not ready')
+        opened.push(id)
+      },
+    }
+    effectQueue.length = 0
+    stateQueue.push(false, true)
+    render({
+      useProjection: () => ({ ...view, handoffSucceeded: true, newSessionId: 'new-session-refresh', autoOpenNewSession: true }),
+      getUiWorkspace: () => uiWorkspaceService,
+      getSessions: () => ({ async refresh() { refreshed += 1 } }),
+    })
+    effectQueue[1]()
+    await timers[2].callback()
+    await timers[3].callback()
+    if (attempts !== 2 || refreshed !== 1 || opened[1] !== 'new-session-refresh') {
+      throw new Error('refused navigation must refresh the catalogue and retry once it is ready')
+    }
+
+    // A permanently unavailable service must stop after the bounded retries.
+    uiWorkspaceService = undefined
+    effectQueue.length = 0
+    stateQueue.push(false, true)
+    render({
+      useProjection: () => ({ ...view, handoffSucceeded: true, newSessionId: 'new-session-unavailable', autoOpenNewSession: true }),
+      getUiWorkspace: () => undefined,
+    })
+    effectQueue[1]()
+    for (let index = 4; index < 8; index += 1) await timers[index].callback()
+    if (timers.length !== 8) throw new Error('unavailable navigation must stop after four attempts')
+
+    // Leaving the source conversation supersedes the pending navigation.
+    effectQueue.length = 0
+    stateQueue.push(false, true)
+    render({ useProjection: () => ({ ...view, handoffSucceeded: true, newSessionId: 'cancelled-handoff' }) })
+    const cancelOpen = effectQueue[1]()
+    cancelOpen()
+    await timers[8].callback()
+    if (!timers[8].cancelled || timers.length !== 9 || opened.length !== 2) throw new Error('unmount must cancel pending handoff navigation')
+
+    // Cancellation while a catalogue refresh awaits must not schedule a retry.
+    let finishRefresh
+    uiWorkspaceService = { openSession() { throw new Error('catalogue not ready') } }
+    sessionsService.refresh = () => new Promise((resolve) => { finishRefresh = resolve })
+    effectQueue.length = 0
+    stateQueue.push(false, true)
+    render({
+      useProjection: () => ({ ...view, handoffSucceeded: true, newSessionId: 'cancel-during-refresh' }),
+    })
+    const cancelRefresh = effectQueue[1]()
+    const refreshing = timers[9].callback()
+    cancelRefresh()
+    finishRefresh()
+    await refreshing
+    if (timers.length !== 10) throw new Error('a cancelled refresh must not restart navigation')
+  } finally {
+    globalThis.setTimeout = originalSetTimeout
+    globalThis.clearTimeout = originalClearTimeout
+    sessionsService.refresh = originalRefresh
+    effectQueue.length = 0
+  }
+}
+
 // The editor renders a textarea, and Save writes the wording to this device.
 stateQueue.push(true, false, '', true, '保存我 {level}')
 const editingRender = render({})
@@ -282,6 +416,65 @@ function findByText(node, text) {
   }
   return undefined
 }
+
+// Plugin Manager threshold settings validate level order and save all fields
+// with the revision provided by its Host-backed form.
+{
+  const accepted = {
+    status: 'ready', revision: 7, writable: true,
+    value: {
+      turnsWatch: 10, turnsSoft: 20, turnsUrgent: 30,
+      stepsWatch: 250, stepsSoft: 500, stepsUrgent: 900,
+      contextWatch: 0.4, contextSoft: 0.6, contextUrgent: 0.85,
+    },
+  }
+  let savedOps
+  let savedRevision
+  const form = {
+    state: accepted,
+    async mutate(operations, revision) {
+      savedOps = operations
+      savedRevision = revision
+      return true
+    },
+  }
+  const customDraft = {
+    ...Object.fromEntries(Object.entries(accepted.value).map(([key, value]) => [
+      key,
+      String(key.startsWith('context') ? Math.round(value * 100) : value),
+    ])),
+    turnsSoft: '22',
+    contextSoft: '65',
+  }
+  stateQueue.push(customDraft, false, false)
+  effectQueue.length = 0
+  const settings = configRegistration.component({ view: 'page', form })
+  if (!settings.props.children.some((node) => node?.type === 'style')) throw new Error('threshold settings must carry styles independently of the conversation dock')
+  const saveThresholds = findByText(settings, '保存阈值')
+  if (saveThresholds === undefined || saveThresholds.props.disabled) throw new Error('valid threshold edits must enable Save')
+  await saveThresholds.props.onClick()
+  if (savedOps?.length !== 9 || savedRevision !== 7) throw new Error('threshold save must atomically submit all values against its revision')
+  if (savedOps.find((operation) => operation.path[0] === 'contextSoft')?.value !== 0.65) {
+    throw new Error('context percentage must convert back to the 0..1 ratio')
+  }
+
+  stateQueue.push({ ...customDraft, turnsWatch: '25', turnsSoft: '22' }, false, false)
+  const invalidSettings = configRegistration.component({ view: 'page', form })
+  const invalidSave = findByText(invalidSettings, '保存阈值')
+  if (invalidSave === undefined || invalidSave.props.disabled !== true) throw new Error('out-of-order thresholds must block save')
+  if (!JSON.stringify(invalidSettings).includes('请按“留意 ≤ 建议交接 ≤ 紧急交接”')) throw new Error('threshold order error must be announced')
+  const summary = configRegistration.component({ view: 'summary' })
+  if (summary !== '自动交接阈值') throw new Error('row summary must be plain text without requiring a form')
+  const unchangedSettings = configRegistration.component({ view: 'page', form })
+  if (findByText(unchangedSettings, '保存阈值')?.props.disabled !== true) throw new Error('unchanged threshold settings must not be saved')
+  const readOnlySettings = configRegistration.component({ view: 'page', form: { ...form, state: { ...accepted, writable: false } } })
+  if (findByText(readOnlySettings, '保存阈值')?.props.disabled !== true) throw new Error('read-only configuration must disable Save')
+  stateQueue.push({ ...customDraft, contextUrgent: '101' }, false, undefined)
+  const invalidPercentage = configRegistration.component({ view: 'page', form })
+  if (findByText(invalidPercentage, '保存阈值')?.props.disabled !== true) throw new Error('context over 100% must block save')
+  effectQueue.length = 0
+}
+
 const saveButton = findByText(editingRender, '保存')
 if (saveButton === undefined) throw new Error('prompt editor missing save button')
 saveButton.props.onClick()

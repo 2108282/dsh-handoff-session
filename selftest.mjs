@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply } from './index.js'
+import { apply, Config } from './index.js'
 
 const temp = await mkdtemp(join(tmpdir(), 'session-handoff-test-'))
 const cleanup = []
@@ -39,6 +39,10 @@ const state = {
   handoffPending: [],
   handoffSucceeded: false,
 }
+
+assert.equal(Config.dict.turnsSoft.meta.volatile, true, 'threshold settings are exposed as live editable fields')
+assert.equal(Config.dict.contextSoft.meta.min, 0)
+assert.equal(Config.dict.contextSoft.meta.max, 1, 'context thresholds use a 0..1 ratio')
 
 const session = {
   id: 'old-session-1',
@@ -185,7 +189,8 @@ const ctx = {
   },
 }
 
-apply(ctx, {})
+let configuredTurnsSoft = 20
+apply(ctx, { turnsSoft: { get: () => configuredTurnsSoft } })
 assert.ok(projection, 'projection registered')
 assert.ok(tool, 'tool registered')
 assert.ok(policySection, 'policy section registered')
@@ -239,9 +244,17 @@ assert.match(pressure, /level: recommended/)
 assert.match(pressure, /handoff: recommended/)
 assert.match(pressure, /cache_read="98%"/)
 
-const policy = policySection.text
+const policy = policySection.text()
 assert.match(policy, /session_handoff/)
 assert.match(policy, /recommended at turn 20/)
+
+// Volatile threshold edits are read by the prompt context, policy, and Client
+// projection without restarting the Host plugin.
+configuredTurnsSoft = 23
+assert.match(policySection.text(), /recommended at turn 23/)
+assert.match(pressureContext.text({ agent: { session } }), /turn>=23/)
+assert.equal(projection.wire.view(state).metrics[0].level, 'watch')
+configuredTurnsSoft = 20
 
 // Exercise the full handoff.
 const result = await tool.execute(
