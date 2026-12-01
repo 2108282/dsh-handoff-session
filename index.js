@@ -909,6 +909,53 @@ function workspaceFor(ctx, cwd) {
   }
 }
 
+/** Inherit the visible source title, stripping only a prefix we recorded. */
+function handoffTitle(ctx, session, continuity, sequence) {
+  let sourceTitle
+  try {
+    sourceTitle = serviceOf(ctx, 'sessionTitle')?.get?.(session)?.title
+  } catch (error) {
+    ctx.logger?.warn?.(`session_handoff could not read the source title: ${String(error)}`)
+  }
+  if (typeof sourceTitle !== 'string' || sourceTitle.trim() === '') {
+    const events = typeof session.snapshotEvents === 'function' ? session.snapshotEvents() : []
+    for (let index = events.length - 1; index >= 0; index--) {
+      if (events[index].type === 'session/title' && typeof events[index].data?.title === 'string') {
+        sourceTitle = events[index].data.title
+        break
+      }
+    }
+  }
+  const incoming = [...continuity.chain.hops]
+    .filter(hop => hop.targetSessionId === session.id)
+    .sort((a, b) => b.sequence - a.sequence)[0]
+  // Reuse the untruncated base so adding the next prefix does not progressively
+  // shorten a long title. A user rename becomes the next inherited base instead.
+  const generatedPrefix = incoming?.targetTitle?.match(/^【\d+】/u)?.[0]
+  const renamedBase = generatedPrefix && sourceTitle?.startsWith(generatedPrefix)
+    ? sourceTitle.slice(generatedPrefix.length).trim()
+    : sourceTitle
+  const baseTitle = (sourceTitle === incoming?.targetTitle ? incoming?.baseTitle : renamedBase)
+    || incoming?.baseTitle || continuity.chain.title || 'Session handoff'
+  return { baseTitle, targetTitle: `【${sequence}】${baseTitle}` }
+}
+
+/** The native rename API pins the title against asynchronous auto-generation. */
+async function renameHandoffTarget(ctx, controller, sessionId, title) {
+  if (typeof controller.rename !== 'function') {
+    return { warning: 'This DSH build has no Session rename API; the inherited title could not be applied.' }
+  }
+  try {
+    const accepted = await controller.rename({ sessionId, title })
+    if (typeof accepted?.title !== 'string' || accepted.title.trim() === '') throw new Error('rename returned no accepted title')
+    return { title: accepted.title }
+  } catch (error) {
+    const warning = `Could not apply the inherited Session title: ${String(error)}`
+    ctx.logger?.warn?.(`session_handoff: ${warning}`)
+    return { warning }
+  }
+}
+
 /** Decide whether the Session recorded by a previous handoff is still reusable.
  *
  * A Session whose stored log was deleted can stay attached to this process for
@@ -1179,6 +1226,19 @@ async function performHandoff(options) {
     }
   }
   if (previousHandoff !== undefined && recordedId !== undefined && !forceNew && previousTarget?.durable === true) {
+    const recordedHop = continuity.chain.hops.find(hop => hop.sequence === previousHandoff.sequence)
+    let titleWarning
+    // An ordinary repeat must not undo a later user rename. Reapply only when
+    // recovering a pending operation or a title write that previously failed.
+    if (recordedHop?.targetTitle && recordedHop.titleApplied !== true) {
+      const renamed = await renameHandoffTarget(ctx, sessionController, recordedId, recordedHop.targetTitle)
+      titleWarning = renamed.warning
+      if (renamed.title) {
+        recordedHop.targetTitle = renamed.title
+        recordedHop.titleApplied = true
+        await saveContinuity(continuity)
+      }
+    }
     if (continuity.recovered) {
       const recoveredHop = continuity.chain.hops.find(hop => hop.sequence === previousHandoff.sequence)
       const previousHop = continuity.chain.hops.find(hop => hop.sequence === recoveredHop.parentHop)
@@ -1197,6 +1257,7 @@ async function performHandoff(options) {
       ...(previousHandoff.transcriptPath !== undefined ? [`- Full transcript: ${previousHandoff.transcriptPath}`] : []),
       ...(continuity !== undefined ? [`- Multi-session task: ${continuity.chain.title} (hop ${String(previousHandoff.sequence).padStart(4, '0')})`, `- Chain index: ${continuity.indexPath}`] : []),
       ...historyWarnings.map(warning => `- History warning: ${warning}`),
+      ...(titleWarning ? [`- Title warning: ${titleWarning}`] : []),
       'Switch to the new Session in the sidebar to continue.',
     ].join('\n')
     return {
@@ -1270,11 +1331,14 @@ async function performHandoff(options) {
   const subagents = await collectSubagents(ctx, session, config, exec.agent)
   const subagentStats = subagentCounters(subagents, config)
 
+  const titlePlan = handoffTitle(ctx, session, continuity, sequence)
+
   const markdown = buildHandoffMarkdown({ args: normalized, session, cwd, now, config, state, transcriptPath, preset: requestedPreset, subagents, continuity: continuityInfo })
   await writeFile(handoffPath, markdown, 'utf8')
   await reserveContinuityHop(continuity, {
     sequence, parentHop: continuity.parentHop, sourceSessionId: session.id,
     createdAt: now.toISOString(), handoffPath, transcriptPath: transcriptPath ?? null,
+    ...titlePlan,
   })
 
   let created
@@ -1328,6 +1392,9 @@ async function performHandoff(options) {
     ctx.logger?.warn?.(`session_handoff could not record the new Session id in the handoff document: ${String(error)}`)
   }
 
+  // Rename before the first continuation prompt can schedule an automatic title.
+  const renamed = await renameHandoffTarget(ctx, sessionController, created.sessionId, titlePlan.targetTitle)
+
   if (continuity !== undefined) {
     try {
       continuity.chain = await persistContinuityHop(continuity, {
@@ -1338,6 +1405,9 @@ async function performHandoff(options) {
         createdAt: now.toISOString(),
         handoffPath,
         transcriptPath: transcriptPath ?? null,
+        baseTitle: titlePlan.baseTitle,
+        targetTitle: renamed.title ?? titlePlan.targetTitle,
+        titleApplied: renamed.title !== undefined,
       })
     } catch (error) {
       throw new Error(`The fresh Session ${created.sessionId} was created, but its multi-Session chain could not be saved: ${String(error)}. The handoff document is at ${handoffPath}.`)
@@ -1372,6 +1442,8 @@ async function performHandoff(options) {
   const message = [
     'Handoff complete. A fresh Session is running.',
     `- New Session: ${created.sessionId}`,
+    ...(renamed.title ? [`- New Session title: ${renamed.title}`] : []),
+    ...(renamed.warning ? [`- Title warning: ${renamed.warning}`] : []),
     ...(presetDropped ? [`- Preset: ${preset} is not available in this profile, so the new Session uses the default preset`] : []),
     ...(attachNote ? [attachNote] : []),
     ...(recordedId !== undefined && previousTarget?.durable === false ? [`- Replaced: ${recordedId} (${previousTarget.reason})`] : []),

@@ -25,6 +25,10 @@ let persistenceAvailable = true
 // Preset ids the fixture profile no longer has; requesting one fails like a
 // real session.create does after a DSH upgrade or a preset rename.
 const stalePresets = new Set()
+const sessionTitles = new Map([['old-session-1', '交接插件维护']])
+const titleOrder = []
+let titleRenameFails = false
+let titleByteLimit = Infinity
 // Workspaces the fixture registry reports; a handoff into a subdirectory of one
 // exercises the refused-attach path.
 const workspaces = []
@@ -135,6 +139,12 @@ const ctx = {
     },
   },
   workspaceRegistry: { list: () => workspaces },
+  sessionTitle: {
+    get(session) {
+      const title = sessionTitles.get(session.id)
+      return title === undefined ? undefined : { title }
+    },
+  },
   agents: { currentInitiator: () => undefined },
   // Host services the durability probe reaches through ctx.get: optional, so
   // the fallback chain stays testable by switching them off.
@@ -178,11 +188,24 @@ const ctx = {
         throw new Error(`session/create-failed: agent preset "${request.agentPreset}" is not in this profile`)
       }
       const sessionId = `new-session-${++createdCount}`
+      titleOrder.push(`create:${sessionId}`)
       liveSessions.add(sessionId)
       persistedSessions.add(sessionId)
       return { sessionId, agentPreset: request.agentPreset }
     },
+    async rename({ sessionId, title }) {
+      titleOrder.push(`rename:${sessionId}`)
+      if (titleRenameFails) throw new Error('fixture title write failure')
+      let accepted = ''
+      for (const character of title) {
+        if (Buffer.byteLength(accepted + character) > titleByteLimit) break
+        accepted += character
+      }
+      sessionTitles.set(sessionId, accepted)
+      return { title: accepted, seq: 1 }
+    },
     async prompt(request, signal) {
+      titleOrder.push(`prompt:${request.sessionId}`)
       assert.equal(signal.aborted, false)
       promptedRequest = request
       return { accepted: true }
@@ -282,6 +305,8 @@ assert.equal(result.status, 'created')
 assert.equal(result.continuity.sequence, 1, 'omitting multiSessionTask still creates an indexed chain')
 assert.ok(result.continuity.indexPath, 'manual and automatic tool calls use the same automatic chain path')
 assert.equal(result.newSessionId, 'new-session-1')
+assert.equal(sessionTitles.get(result.newSessionId), '【1】交接插件维护')
+assert.deepEqual(titleOrder.slice(0, 3), ['create:new-session-1', 'rename:new-session-1', 'prompt:new-session-1'], 'pin inherited title before admitting the continuation prompt')
 assert.ok(result.transcriptPath, 'transcript sidecar path returned')
 assert.equal(concluded, true)
 assert.equal(createdRequest.cwd, temp)
@@ -561,6 +586,59 @@ assert.equal(pendingCall.status, 'reused')
 assert.equal(pendingCall.newSessionId, 'pending-target')
 assert.equal(promptedRequest.sessionId, 'pending-target')
 assert.equal(createdCount, beforePendingCreate, 'recovery must not create another successor')
+
+// Successors retain the visible task title, increment only our own prefix, and
+// preserve meaningful numeric prefixes that were part of the original title.
+sessionTitles.set('title-source', '【2026】资料分析复习')
+const titledSource = { ...session, id: 'title-source' }
+const titleExec = source => ({ agent: { session: source }, signal: new AbortController().signal, concludeTurn() {} })
+const titledFirst = await tool.execute({ summary: 'Different summary must not become the visible title.', nextPrompt: 'Continue.' }, titleExec(titledSource))
+assert.equal(sessionTitles.get(titledFirst.newSessionId), '【1】【2026】资料分析复习')
+const titledSecond = await tool.execute({ summary: 'Second phase.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: titledFirst.newSessionId }))
+assert.equal(sessionTitles.get(titledSecond.newSessionId), '【2】【2026】资料分析复习')
+sessionTitles.set(titledSecond.newSessionId, '用户重新命名的任务')
+const beforeRenameRetry = titleOrder.length
+const titleRepeated = await tool.execute({ summary: 'Repeat.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: titledFirst.newSessionId }))
+assert.equal(titleRepeated.status, 'reused')
+assert.equal(sessionTitles.get(titledSecond.newSessionId), '用户重新命名的任务')
+assert.equal(titleOrder.length, beforeRenameRetry, 'ordinary reuse must not overwrite a later manual rename')
+const titledThird = await tool.execute({ summary: 'Third phase.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: titledSecond.newSessionId }))
+assert.equal(sessionTitles.get(titledThird.newSessionId), '【3】用户重新命名的任务')
+sessionTitles.set(titledThird.newSessionId, '【3】保留序号后编辑的任务名')
+const titledFourth = await tool.execute({ summary: 'Fourth phase.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: titledThird.newSessionId }))
+assert.equal(sessionTitles.get(titledFourth.newSessionId), '【4】保留序号后编辑的任务名')
+
+// Use the original untruncated base on later hops, even if the Host caps UTF-8
+// title bytes. The source title may be read directly from durable title events.
+const longBase = '跨会话标题'.repeat(30)
+titleByteLimit = 60
+const longFirst = await tool.execute({ summary: 'Long title.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: 'long-title-source', snapshotEvents: () => [{ type: 'session/title', data: { title: longBase } }] }))
+const longSecond = await tool.execute({ summary: 'Long title phase two.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: longFirst.newSessionId }))
+const longChain = JSON.parse(await readFile(join(legacyDirectory, 'chains', longSecond.continuity.id, 'chain.json'), 'utf8'))
+assert.equal(longChain.hops[1].baseTitle, longBase)
+assert.equal(Buffer.byteLength(sessionTitles.get(longSecond.newSessionId)) <= 60, true)
+assert.ok(sessionTitles.get(longSecond.newSessionId).startsWith('【2】跨会话标题'))
+titleByteLimit = Infinity
+
+// Title errors are visible and do not lose a successful handoff. A retry can
+// repair the title without creating another successor.
+titleRenameFails = true
+const failedTitleSource = { ...session, id: 'failed-title-source' }
+const failedTitle = await tool.execute({ goal: 'Fallback task title', summary: 'A phase.', nextPrompt: 'Continue.' }, titleExec(failedTitleSource))
+assert.equal(failedTitle.status, 'created')
+assert.match(failedTitle.message, /Title warning: Could not apply/)
+const beforeTitleRepair = createdCount
+titleRenameFails = false
+const repairedTitle = await tool.execute({ summary: 'Retry.', nextPrompt: 'Continue.' }, titleExec(failedTitleSource))
+assert.equal(repairedTitle.status, 'reused')
+assert.equal(createdCount, beforeTitleRepair)
+assert.equal(sessionTitles.get(repairedTitle.newSessionId), '【1】Fallback task title')
+const renameApi = ctx.sessionController.rename
+delete ctx.sessionController.rename
+const noRenameApi = await tool.execute({ summary: 'Compatibility fallback.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: 'no-rename-api' }))
+assert.equal(noRenameApi.status, 'created')
+assert.match(noRenameApi.message, /Title warning: This DSH build has no Session rename API/)
+ctx.sessionController.rename = renameApi
 subagentAvailable = true
 
 // Compatibility: a DSH build that exposes only the hard requirements (tools +

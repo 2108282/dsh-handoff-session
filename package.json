@@ -1,6 +1,6 @@
 {
   "name": "dsh-handoff-session",
-  "version": "0.9.6",
+  "version": "0.9.7",
   "description": "Pressure-aware session handoff for DeepSeek Harness: writes a handoff doc before a long session degrades, then continues in a fresh session in the same workspace. Subagents are snapshotted, still-running ones are interrupted, and unfinished tasks are handed to fresh subagents; a session without subagents simply gets the normal handoff. The handoff request itself is editable from the panel. A status pip and its label shade from green to blue to amber to red as pressure rises.",
   "type": "module",
   "license": "MIT",
