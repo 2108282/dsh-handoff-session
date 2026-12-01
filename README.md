@@ -1,6 +1,6 @@
 # Session Handoff（会话交接）
 
-DeepSeek Harness 的 Host + Client 插件：在长会话开始“降智”前，让模型自己判断一个合适的收尾点，写出交接文档，并在同一工作目录里自动开一个新会话继续干活。每次交接都自动建链或续链，手动交接同样进入连续索引。旧会话的子智能体会一起迁移：还在跑的先打断，没做完的任务写成自包含的接手提示词，由新会话重新派出子智能体接着做；没有子智能体时跳过迁移步骤。
+DeepSeek Harness 的 Host + Client 插件：在长会话开始“降智”前，让模型自己判断一个合适的收尾点，写出交接文档，并在同一工作目录里自动开一个新会话继续干活。每次交接都自动建链或续链，手动交接同样进入连续索引。旧会话的子智能体会一起迁移：先关闭旧执行树的准入并确认整棵后代树停止，再把最终状态和没做完的任务写成自包含的接手提示词，由新会话重新派出子智能体接着做。
 
 它替代的手工流程是：让模型写交接文档 → 点“下一步” → 复制提示词 → 新建会话 → 粘贴。现在只需要模型调用一次 `session_handoff`。
 
@@ -9,10 +9,17 @@ DeepSeek Harness 的 Host + Client 插件：在长会话开始“降智”前，
 1. **压力投影**：折叠每个会话的 `turn/start`、`step/start`、`request/context`、`assistant/message`、`tool/call`、`tool/result` 事件，得到轮数、步数、上下文占用、累计 token、缓存命中率。
 2. **动态提示**：每次请求都会在运行时上下文里加入一段 `<session-pressure>`，告诉模型当前压力和 `level`（`low` / `watch` / `recommended` / `urgent`）。
 3. **策略段**：系统提示里加入“会话寿命与交接”规则，在 `recommended` / `urgent` 或用户明确要求交接时，于可持久化检查点调用工具。
-4. **交接工具**：`session_handoff` 把目标、现状、已完成、待办、决策、关键文件、验证结果写进 `<cwd>/.dsh/handoffs/chains/<chain-id>/<编号>-handoff.md`，同时写一份可检索的 `<编号>-transcript.md`；每次自动建链或续链，旧交接按明确 Session 关系补入索引并保留原文件。还会快照旧会话的子智能体（默认打断仍在跑的），把它们的任务和进度写进文档，并给每个没跑完的子智能体生成自包含的接手提示词；随后新建会话，发送“读交接文档 + 索引 + 继续指令”，最后结束旧回合。新会话先读本轮交接，缺细节时再按需 `grep` 历史转录，不会整份塞进上下文。
+4. **交接工具**：`session_handoff` 先持久化 `preparing` 状态，调用原生 `drainDescendants` 关闭当前精确 root 的准入并等待整棵后代树停止（含孙级与启动中的子智能体，最多等待 30 秒）。确认停止后，才做最终子智能体快照，把目标、现状、已完成、待办、决策、关键文件、验证结果写进 `<cwd>/.dsh/handoffs/chains/<chain-id>/<编号>-handoff.md`，同时写一份可检索的 `<编号>-transcript.md`；每次自动建链或续链，旧交接按明确 Session 关系补入索引并保留原文件。每个没跑完的子智能体会生成自包含的接手提示词；随后才创建或续接新会话，发送“读交接文档 + 索引 + 继续指令”，最后结束旧回合。新会话先读本轮交接，缺细节时再按需 `grep` 历史转录，不会整份塞进上下文。
 5. **界面**：`client.js` 在输入框下方右侧只放一个 6px 状态点 + “会话交接”四个字，不占图标位、不挡内置状态。状态点的颜色随压力从绿 → 蓝 → 琥珀 → 红逐级变化（绿=健康、蓝=留意、琥珀=建议交接、红=尽快交接；交接中为琥珀色脉冲，完成后变回绿色），「会话交接」四个字的颜色也跟着同一套等级色走；配色只用 DSH 调色板里真实存在的 token（`--dsw-alias-state-success/warn/error-primary` 与 `--dsw-static-blue-500`），不再用会被解析成近黑色的 `--dsw-alias-brand-primary`。点这四个字展开面板，能看到三项阈值进度。点“现在交接”会直接把交接指令填进输入框并发送，不需要复制提示词；这条指令可以在面板里「编辑」改成自己的说法，也可以在配置里设 `handoffPrompt`。交接完成后会自动切到新会话，也可以手动点“打开新会话”。
 
 新会话不会看到旧对话，所以工具参数里的 `summary` 和 `nextPrompt` 必须是自包含的。
+
+## 0.9.8 更新
+
+- 默认 `subagents: interrupt` 使用持久化的准备状态和原生整树停止屏障；确认旧树停止后才做最终快照、创建或续接新会话。`keep` / `off` 旧模式会明确拒绝交接，要求改为 `interrupt`，不会静默覆盖配置。
+- 等待 30 秒超时或停止失败都不启动新任务。超时且原停止请求仍在等待时，可发新用户文本授权旧 parent 当前回合重试 `session_handoff`，继续等待同一屏障；原生停止失败会持久化为 `stopFailed` 并阻止重试，须先核对停止失败的工作，再在新 Session 手动接续。
+- 旧 live root 的准入截止不可逆；新用户文本仅授权旧 parent 当前回合说明情况或按上述条件重试，不会重新开放该 root 的子代理。子代理自动消息不会触发旧 parent 执行；迟到消息逐条存档，第一版不自动转发。
+- 自动建链、标题继承、手动提示词及压力阈值保持原有行为。
 
 ## 0.9.7 更新
 
@@ -118,7 +125,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 - 官方目录 PR：**#11897 已于 2026-11-04 00:56（+08:00）合并**，条目 `data/plugins/BlueOcean3214__dsh-handoff-session.yml` 已进 `awesome-dsh-plugin`；官方「发现」页与 `dsh-market` 面板（`https://awesome-dsh-plugin.com/plugins.json`）都能搜到，详情页 `https://awesome-dsh-plugin.com/p/BlueOcean3214/dsh-handoff-session/`。后续改标题/分类直接给该 YAML 提小 PR 即可，不用重发 npm。
 - `screenshots.json`（可选）：仓库根放 1–8 张截图能让详情页更好看，需要真实界面截图后再加。
-- `engines.dsh`：从 0.9.1 起写 `>=0.2.0-rc.2 <0.3.0-0`（与 npm 上 `dsh-mnemon`、`dshmarket` 等插件声明的区间取交集，覆盖当前的 `0.2.1-rc.3`），`engines.node` 为 `>=20`。DSH 未来的 0.3/1.0 会被安装前拦下，而不是装上去才炸。
+- `engines.dsh`：0.9.1–0.9.7 使用 `>=0.2.0-rc.2 <0.3.0-0`，历史桌面验证版本为 `0.2.1-rc.3`。0.9.8 提高到 `>=0.2.3-alpha.3 <0.3.0-0`，要求原生整树停止与执行准入接口；`engines.node` 仍为 `>=20`。DSH 0.3/1.0 会被安装前拦下。
 - 交接时新会话的 preset：取 `agentPreset` 参数，没给就沿用旧会话的 preset。若该 preset 在当前 profile 已不存在（升级 DSH 或改过预设名），会**自动去掉 preset 重试一次**，用 profile 默认预设开新会话，并在返回消息里写明；这正是 0.9.0 及更早版本「交接失败、开不了新会话」的主因。
 
 > 发布细节：`npm publish` 首次上传返回 `202` + “being processed”，registry 里先出现一个 `0.0.0-stage` 占位版本，这次约 1 分钟后 `dist-tags.latest` 才变成 `0.6.1`——这是 npm 的暂存机制，不是失败。账号开了 2FA 时用带 bypass-2FA 的 granular token 发布。从 0.9.0 那次起，用户要求把这颗 token 常驻在 `C:\Users\Santuo\.npmrc`（`//registry.npmjs.org/:_authToken=npm_…`），所以以后发版直接 `npm publish` 即可；注意旧 token 会静默变成 `401 Unauthorized`（响应体为空），先 `npm whoami` 确认再发。
@@ -143,7 +150,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 | `transcriptMaxChars` | `120000` | 转录字符上限，超出时省略中段 |
 | `transcriptReasoning` | `false` | 是否把模型 reasoning 也写进转录 |
 | `transcriptToolOutput` | `true` | 是否把工具参数和工具结果写进转录 |
-| `subagents` | `interrupt` | 子智能体处理方式：`off` 忽略 / `keep` 只记录 / `interrupt` 记录并打断仍在跑的 |
+| `subagents` | `interrupt` | 安全交接须用 `interrupt`：确认整棵后代树停止后快照；旧值 `off` / `keep` 会明确拒绝交接，要求切换，不自动改配置 |
 | `subagentTakeover` | `true` | 给每个未完成子智能体生成接手提示词，交给新会话重新派出 |
 | `subagentMaxItems` | `8` | 详细记录多少个直接子智能体（0–50） |
 | `subagentChars` | `900` | 子智能体任务/进度每段最多保留多少字符（200–8000） |
@@ -156,7 +163,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 ### 转录旁路
 
-交接时除了 `handoff-*.md`，还会在同一个目录写一份 `handoff-*.transcript.md`：
+交接时除了 `<编号>-handoff.md`，还会在同一个任务链目录写一份 `<编号>-transcript.md`：
 
 - 只收录人类 `user/message`、助手正文、`tool/call` 参数、`tool/result` 输出；默认不写 reasoning，也不写运行时注入；
 - **不会**自动塞进新会话的上下文，新会话第一轮只读摘要；缺细节时再 `read`/`grep` 这份文件；
@@ -199,14 +206,18 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 ### 子智能体交接
 
-交接时 Host 会调用 `subagents.listDescendants(sessionId)`，取这个会话名下的子智能体会话：
+交接时 Host 先持久化 `preparing` 状态，再调用原生 `subagents.drainDescendants`，将停止屏障绑定到旧 parent 当前的精确 root（exact root）：
 
-- 只详细读 **直接子级**（`depth: 1`），最多 `subagentMaxItems` 个；更深的孙级只统计 running 数、不单独成节，因为它们的任务属于各自父级。
-- 每个子智能体记下：标签、会话 id、模式（`continuable` / `one-shot` / …）、交接时状态（running / inactive）、原任务（第一条人类 user/message）、最近进展（最后一条助手正文）、最后调用的工具、轮次/步数、最后回合是否 `completed`。
-- `subagents: interrupt` 时，对所有仍在 running 的后代调用 `subagents.interrupt(id, authority)`（父 Agent 在线用 `{kind:'ancestor', agent}`，否则用 `{kind:'user', parentSessionId}`）。这是 fire-and-forget：工具只保证“已发出打断请求”，不等待子会话真正停下。
+- 屏障关闭整棵旧执行树的准入，并覆盖所有后代，包括孙级和启动中的子智能体。最多等待 30 秒，只有原生确认停止后才读取最终快照、写入交接并创建或续接新会话；没有子智能体时也须经过安全屏障。
+- 停止范围覆盖整树；最终快照只详细读 **直接子级**（`depth: 1`），最多 `subagentMaxItems` 个。更深的孙级只统计、不单独成节，因为它们的任务属于各自父级；记录数量上限不影响停止范围。
+- 每个子智能体记下：标签、会话 id、模式（`continuable` / `one-shot` / …）、交接时状态（running / inactive）、原任务（第一条原生 `agent-message` 任务或旧版 `user` 来源的 user/message）、最近进展（最后一条助手正文）、最后调用的工具、轮次/步数、最后回合是否 `completed`。
+- 等待超时不会启动新任务，也不会撤销原停止请求。若原请求仍在等待，可发新用户文本授权旧 parent 当前回合重试 `session_handoff`，加入同一停止屏障；确认停止后才可继续交接。原生停止失败则持久化为 `stopFailed`，后续重试不会通过再次调用空树停止来清除失败；先核对停止失败的工作，再在新 Session 手动接续。
+- 插件热重载时按精确 root 保留并复用原停止屏障。若进程或 root 生命周期变化导致尚未确认的原屏障不可获取，将明确拒绝自动恢复；不能用一次空树停止清除未知结果，须先核对旧工作再在新 Session 手动接续。
+- 旧 live root 的准入截止不可逆。新用户文本仅授权旧 parent 当前回合说明情况或在超时后重试交接，不能重新开放该 root 的子代理；这不表示同一 Session ID 永远不能恢复为新的 root。
+- 迟到消息按原生 `message.id` 去重，在配置的 `handoffDir/admissions/<sha256(sourceSessionId)>/messages/` 下逐条存为 `.json`，记录来源 `agent-message` / `subagent-settled`。子代理自动消息不能使旧 parent 执行，第一版不自动转发给新会话。
 - 新会话**无法给旧子智能体发消息**（旧子级挂在旧父会话下），所以续接提示里附 `## 子智能体接手`：每个未完成子智能体一段 fenced 的接手提示词（原任务、已做进度、最后工具、核对现状/只补缺口的步骤），由新会话用自带 `subagent` 工具重新派出。已 `completed` 的子智能体只进文档，不进接手清单。
-- 子智能体日志读失败只记 warning，不阻塞交接；读不到内容时文档仍列会话 id 和状态。
-- `subagentTakeover: false` 只写文档、不生成接手提示词；`subagents: off` 完全不碰子智能体。
+- 确认停止后，子智能体日志读失败只记 warning，读不到内容时文档仍列会话 id 和状态；日志读取失败不等同于原生停止失败。
+- `subagentTakeover: false` 只写文档、不生成接手提示词，仍须确认整树停止；旧的 `subagents: keep` / `off` 配置会明确拒绝交接并要求改为 `interrupt`，不会静默覆盖。
 
 ### 自定义交接提示词
 
@@ -220,14 +231,17 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 ## 兼容性
 
-- `package.json` 声明 `engines.dsh: ">=0.2.0-rc.2 <0.3.0-0"`、`engines.node: ">=20"`；开发与真机验证用的是 DSH 桌面版 `0.2.1-rc.3`。DSH 1.0 或 0.3 起属于未验证区间，市场安装时会被 `engines.dsh` 拦下，而不是装上去再炸宿主。
+- 0.9.8 的 `package.json` 声明 `engines.dsh: ">=0.2.3-alpha.3 <0.3.0-0"`、`engines.node: ">=20"`；最低版本对应已核对的原生整树停止与执行准入接口。早期 DSH 桌面版 `0.2.1-rc.3` 的验证仅是历史记录，不满足 0.9.8 的最低版本要求。DSH 1.0 或 0.3 起属于未验证区间，市场安装时会被 `engines.dsh` 拦下。
 - 插件激活只硬依赖 `tools` 与 `systemPrompt` 两个服务；其余服务（`sessionProjections` / `sessionController` / `sessionQuery` / `sessionPersistence` / `subagents` / `workspaceRegistry` / `agentPresets`）都是可选解析（`ctx.get()` 优先，取不到再回落到同名属性）。
-- 可选服务缺失时的降级行为：没有 `sessionProjections` → 压力投影不注册，面板与 `<session-pressure>` 保持空，Host 日志有一条 warning，不影响其它插件；没有 `subagents` → 交接照常，文档里不出现子智能体小节；没有 `sessionQuery` / `sessionPersistence` → 复用判定退到 `resolveAgent()`，再不行按“耐久性未验证”允许复用；没有 `agentPresets` → 面板隐藏“下个会话模式”，交接仍可用。
-- 唯一硬失败是 `sessionController`（`create` / `prompt`）：没有它就无法开新会话，工具会直接报错并说明“这个 DSH 版本还没被支持”，且在任何写盘之前失败，不会留下半份交接文档。
+- 可选服务缺失时的降级行为：没有 `sessionProjections` → 压力投影不注册，面板与 `<session-pressure>` 保持空，Host 日志有一条 warning，不影响其它插件；没有 `sessionQuery` / `sessionPersistence` → 复用判定退到 `resolveAgent()`，再不行按“耐久性未验证”允许复用；没有 `agentPresets` → 面板隐藏“下个会话模式”，交接仍可用。
+- 0.9.8 安全交接要求原生 `subagents.drainDescendants` 停止屏障可用；服务或接口缺失时明确拒绝交接，不能降级为只发打断请求。没有 `sessionController`（`create` / `prompt`）同样无法开新会话，工具会直接报错并说明版本支持限制。
 - Client 半只硬依赖 `slots`；`conversation.composer.dock` 槽不存在时状态栏不显示，Host 侧交接仍然可用。
 - 报兼容问题时请附上 DSH 版本（桌面版看 `关于`，或读 `%USERPROFILE%\.dsh\dsh-runtimes\dsh-primary-runtime\runtime.json` 里的 `desktopVersion`）和插件版本。
 
 ## 已验证
+
+以下为各历史版本的验证记录；0.8.0 的打断结果不代表 0.9.8 整树停止屏障已在真实会话验证。
+
 - `node --check index.js` 通过，`node selftest.mjs` 输出 `selftest: ok`。
 - `node --check client.js` 通过，`node client-selftest.mjs` 输出 `client selftest: ok`（用假 React/模块加载器渲染折叠态、展开态、已交接态和无投影态）。
 - bundle 已用 `plugin_manager install_bundle` 安装到 `desktop` profile，Host 激活成功；实时运行时上下文里能看到 `<session-pressure ...>`，`context_tokens` 为完整 prompt（含缓存命中），`cache_read` 为合理百分比。
@@ -238,6 +252,8 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 - 真实 GUI（desktop profile，0.5.1 时代验证；当前已升到 0.6.0 并改名为 `dsh-handoff-session`）已由用户确认：`Ctrl+R` 刷新后“会话交接”入口可见，弹层里“下个会话模式”下拉框列出 `标准` / `PTC` / `极简` / `创造` 并能选中“创造模式”；`plugin_manager list_plugins` 同时显示 `include:preset-standard` / `preset-ptc` / `preset-minimal` / `preset-cordis` 均 active，`include:session-handoff` active。
 - 真实 GUI 已确认自动跳转有效：交接后界面自动切到新会话，无需手动点“打开新会话”。选中“创造模式”后交接文档头部记 `Agent 预设: cordis`，新会话的工具集里也确实带 `cordis_inspect_*`（Agent Teams 同样可用），说明下拉选择按 `提示词 → agentPreset → 创建请求` 全链路生效。
 - 子智能体交接（0.8.0）在真实 GUI 里跑过一遍：旧会话派出 `quick`（已完成）与 `slow`（`Start-Sleep -Seconds 600`）两个子智能体后立即交接；交接文档出现 `## 子智能体 (2/2)`，`slow` 状态为“交接时仍在运行，已请求打断”；续接提示里出现 `## 子智能体接手` 与 `slow` 的自包含接手提示（原任务、已有进度、最后工具）。此时 `slow` 的后台作业在交接瞬间被 `kill`（会话日志 `status: killed`，`turn/end: aborted`），600 秒后也没有写出 `slow-done.txt`，进程表无残留。
+
+0.9.8 的自动化回归入口为 `node selftest.mjs`、`node client-selftest.mjs` 和新增的 `node admission-selftest.mjs`。准入自测检查旧 parent 的执行边界、迟到消息归档及停止屏障；这些自测不能替代原生整树停止的真实会话验证。
 
 > 工具列表是按回合生成的：安装/启用插件后，当前这一回合不会立刻多出 `session_handoff`，下一回合（或新会话）才会出现。这是正常现象。
 
@@ -250,8 +266,8 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 - 指定的 agent preset 不存在或已损坏时，创建新会话会失败；交接文档已经写好并保留，工具错误里带文档路径。
 - 创建新会话或发送续接提示失败时，工具返回错误并保留交接文档路径，方便重试。
 - 转录写入失败不会阻塞交接：文档照常生成，工具结果的 `transcriptPath` 为 `null`，Host 日志里有 warning。
-- 子智能体只快照交接那一刻的状态；打断是“发请求不等待”，旧子智能体可能还会跑完当前一步才停。新会话拿到的是任务与进度摘要，不是旧子会话本身；它必须用 `subagent` 重新派出，旧子智能体的完整日志仍可从侧边栏进入。
-- 子智能体日志读失败、`subagents` 服务不存在时交接照常进行：文档里不出现子智能体小节或只列会话 id，工具结果的 `subagents.available` 为 `false`。
+- 子智能体最终快照在原生确认旧树停止后读取；超时或停止失败时不启动新任务。新会话拿到的是任务与进度摘要，不是旧子会话本身；它必须用 `subagent` 重新派出，旧子智能体的完整日志仍可从侧边栏进入。
+- 确认停止后，子智能体日志读失败可降级为只列会话 id；`subagents` 服务或原生停止接口不可用则明确拒绝交接。旧 root 截止后的迟到消息只归档；底层可能发生一次唤醒，但自动消息不能使旧 parent 再次进入模型或工具执行，也不自动转发。
 - 旧会话不会自动删除；它保留完整记录，用户可以在侧边栏手动归档。
 - 交接成功后，Client 半默认自动切到新会话；`autoOpenNewSession: false` 可以关掉自动跳转，状态栏会保留“打开新会话”按钮。若前端没有加载 Client 半，仍可从侧边栏进入新会话，工具结果里也写明了新会话 id 和文档路径。
 
@@ -259,7 +275,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 1. 安装后刷新一次 Web 页面；输入框下方右侧应出现“会话交接”四个字。点开它能看到上下文、轮数、步数三项进度。
 2. 新开一个会话，让它做一件小事，然后直接说“调用 session_handoff 演示一下”，确认：
-   - 生成了 `.dsh/handoffs/*.md` 和同名的 `*.transcript.md`；
+   - 生成了 `.dsh/handoffs/chains/<chain-id>/<编号>-handoff.md`、`<编号>-transcript.md` 和链索引；
    - 侧边栏出现新会话，界面自动跳过去（或点状态栏里的“打开新会话”）；
    - 新会话第一轮自动开始，并引用了交接文档；
    - 旧会话最后一条是工具结果。
@@ -267,6 +283,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 4. 交接完成后界面应自动切到新会话（`autoOpenNewSession: false` 时留在原地，状态栏出现“打开新会话”）；手动点状态栏的“打开新会话”也应能切过去。
 5. 在新会话里追一句“上一轮那个命令的完整输出是什么”，它应该去 `grep` 转录文件，而不是说“看不到旧对话”。
 6. 把阈值临时调低（例如 `turnsSoft: 1`）可以看到“会话交接”四个字从次要色变成警告色，`<session-pressure>` 也同步变化。
-7. 子智能体验证：让旧会话用 `subagent` 派一个耗时任务，在它还在跑时交接。交接文档应有 `## 子智能体` 小节，续接提示应有 `## 子智能体接手`；新会话应能用 `subagent` 按提示词重新派出，且旧会话侧边栏里的子会话状态变为已打断/已结束。
+7. 子智能体验证：让旧会话派出含孙级的耗时任务，在仍有运行中或启动中的子智能体时交接。应先确认旧树停止，再生成最终 `## 子智能体` 快照和 `## 子智能体接手` 提示，新会话才可重新派出。超时应不启动新任务，原请求仍在等待时可发新用户文本重试同一屏障；停止失败应持久阻断自动交接，提示核对旧工作并在新 Session 手动接续。旧 root 不得再接受子代理，迟到消息应按原生 id 在 `handoffDir/admissions/<sha256(sourceSessionId)>/messages/` 逐条存为 `.json`，且不触发旧 parent 执行或自动转发。
+8. 将 `subagents` 配为 `keep` / `off` 后调用交接，应明确拒绝并要求切换为 `interrupt`，配置值保持原样；同时回归自动建链、标题继承、手动提示词和压力阈值行为。
 
 > 本机没有可用的 Electron 浏览器（`dsh_browser_open` 报 browser provider unavailable），界面视觉验证由用户在真实桌面窗口里手工完成；`session-handoff` 占位已用 Client 的 `Slots.listSubTree` 确认 active。刷新后若状态栏仍不出现，先看浏览器控制台是否有 Client 半的加载错误。

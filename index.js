@@ -20,6 +20,7 @@ import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
 import { existingChainHandoff, persistContinuityHop, reserveContinuityHop, resolveContinuity, saveContinuity, withContinuityLock } from './continuity.js'
+import { createAdmission } from './admission.js'
 
 const PROJECTION_KEY = 'sessionHandoffPressure'
 const TOOL_NAME = 'session_handoff'
@@ -342,7 +343,7 @@ Every handoff, including a manual request, automatically creates or continues a 
 
 When the handoff request names a next-Session mode (for example \`agentPreset: "ptc"\`), pass that exact id as the \`agentPreset\` argument. Omit \`agentPreset\` only when the request says to inherit the current mode.
 
-${config.subagents === 'off' ? '' : `The handoff also snapshots this Session's subagents into the document. With \`subagents: "${config.subagents}"\`, still-running ones are ${config.subagents === 'interrupt' ? 'interrupted (fire-and-forget) so they stop spending tokens' : 'left running'}; the fresh Session receives a self-contained resume prompt for each unfinished subagent and respawns it with its own \`subagent\` tool. Do not rely on the fresh Session being able to message the old children directly.`}
+Safe handoff requires \`subagents: "interrupt"\`: it closes the exact old subagent tree, waits for startup and cleanup to settle, then snapshots final progress. A pending stop timeout starts no successor task; a new user request may retry waiting on that barrier. A native stop failure remains blocked: inspect and stop the failed work, then manually continue in a fresh Session. Legacy \`keep\` / \`off\` modes refuse handoff with an actionable error instead of silently changing their behavior. The cutoff cannot be undone on this live root. The fresh Session re-dispatches unfinished tasks with new subagents. Late child messages are archived and never authorize the old parent to continue. A new user request can authorize one old-parent turn, but cannot reopen that tree. Do not rely on the fresh Session being able to message the old children directly.
 
 Current thresholds: recommended at turn ${config.turnsSoft}, step ${config.stepsSoft}, or context ${Math.round(config.contextSoft * 100)}%; urgent at turn ${config.turnsUrgent}, step ${config.stepsUrgent}, or context ${Math.round(config.contextUrgent * 100)}%.`
 }
@@ -430,8 +431,9 @@ function summarizeSubagentEvents(events, maximum) {
       continue
     }
     if (type === 'user/message') {
-      // The first genuine user message is the task the parent handed over.
-      if (data.source?.kind !== 'user') continue
+      // Current hosts attribute the initial delegated task to its parent Agent;
+      // older logs used a user source. Neither is inferred from message text.
+      if (!['user', 'agent-message'].includes(data.source?.kind)) continue
       if (task === '') task = stripParentBoilerplate(contentText(data.content, maximum))
       continue
     }
@@ -459,11 +461,11 @@ function summarizeSubagentEvents(events, maximum) {
  * Snapshot the Session's subagents for the handoff.
  *
  * Only direct children are read in detail (deeper descendants belong to their
- * parent's task); every still-running descendant is interrupted when the
- * `interrupt` mode is active. The fresh Session cannot message these children
+ * parent's task). The exact tree has already been drained and confirmed stopped.
+ * The fresh Session cannot message these children
  * directly, so it receives self-contained resume prompts instead.
  */
-async function collectSubagents(ctx, session, config, agent) {
+async function collectSubagents(ctx, session, config) {
   const report = {
     available: false,
     error: undefined,
@@ -526,25 +528,7 @@ async function collectSubagents(ctx, session, config, agent) {
     report.items.push(item)
   }
 
-  if (config.subagents === 'interrupt') {
-    for (const row of children.filter((entry) => entry.activity === 'running')) {
-      const item = report.items.find((entry) => entry.id === row.id)
-      try {
-        service.interrupt(
-          row.id,
-          agent !== undefined
-            ? { kind: 'ancestor', agent }
-            : { kind: 'user', parentSessionId: session.id },
-        )
-        report.interruptRequested += 1
-        if (item !== undefined) item.interruptRequested = true
-      } catch (error) {
-        report.interruptFailed += 1
-        if (item !== undefined) item.interruptError = String(error)
-        ctx.logger?.warn?.(`session_handoff could not interrupt subagent ${row.id}: ${String(error)}`)
-      }
-    }
-  }
+  if (report.running > 0) throw new Error('Subagent tree still reports running work after drain; refusing to start a successor')
   return report
 }
 
@@ -1004,11 +988,12 @@ async function probeHandoffTarget(ctx, sessionId) {
 }
 
 /** Register the tool. */
-function createTool(ctx, config, completed, inFlight) {
+function createTool(ctx, config, completed, inFlight, admission) {
   return {
     name: TOOL_NAME,
+    isConcurrencySafe: () => false,
     description:
-      'Create a durable handoff and continue the work in a fresh Session. Use a clean checkpoint when requested by the user or when session pressure is recommended/urgent. Every handoff automatically creates or continues a file-based chain, including manual handoffs; matching legacy predecessors are recovered by exact Session ids. It writes a Markdown handoff and searchable transcript, snapshots subagents, opens and prompts a fresh Session, then ends this turn. The new Session cannot see this conversation: supply self-contained state and instructions. multiSessionTask.title optionally names a new chain; omitting it never disables indexing. Report any history-recovery warnings.',
+      'Create a durable handoff and continue the work in a fresh Session. Use a clean checkpoint when requested by the user or when session pressure is recommended/urgent. It confirms the old subagent tree is stopped before taking a final snapshot and starting new work; late child messages are archived and cannot authorize old-parent execution. Every handoff automatically creates or continues a file-based chain, including manual handoffs; matching legacy predecessors are recovered by exact Session ids. It writes a Markdown handoff and searchable transcript, opens and prompts a fresh Session, then ends this turn. The new Session cannot see this conversation: supply self-contained state and instructions. multiSessionTask.title optionally names a new chain; omitting it never disables indexing. Report any history-recovery warnings.',
     parameters: {
       type: 'object',
       properties: {
@@ -1139,7 +1124,10 @@ function createTool(ctx, config, completed, inFlight) {
 
       const cwd = session.header.cwd ?? process.cwd()
       const directory = isAbsolute(config.handoffDir) ? config.handoffDir : join(cwd, config.handoffDir)
-      const operation = withContinuityLock(directory, () => performHandoff({ ctx, config, session, args, exec }))
+      const operation = withContinuityLock(directory, async () => {
+        try { return await performHandoff({ ctx, config, session, agent, args, exec, admission }) }
+        finally { admission.finish(agent) }
+      })
       inFlight.set(session.id, operation)
       try {
         const result = await operation
@@ -1154,7 +1142,7 @@ function createTool(ctx, config, completed, inFlight) {
 
 /** Perform the handoff: document, fresh Session, continuation prompt. */
 async function performHandoff(options) {
-  const { ctx, config, session, args, exec } = options
+  const { ctx, config, session, agent, args, exec, admission } = options
   const cwd = session.header.cwd ?? process.cwd()
   const labels = LABELS[config.language] ?? LABELS.zh
   const now = new Date()
@@ -1208,12 +1196,14 @@ async function performHandoff(options) {
   }
 
   const directory = isAbsolute(config.handoffDir) ? config.handoffDir : join(cwd, config.handoffDir)
-  const continuity = await resolveContinuity(directory, session.id, args?.multiSessionTask, cwd, normalized.goal?.trim() || summary, forceNew)
+  const oldAdmission = await admission.read(directory, session.id)
+  const continuity = await resolveContinuity(directory, session.id, args?.multiSessionTask, cwd, normalized.goal?.trim() || summary, forceNew, oldAdmission)
   // Rebuild the derived index/links on retries too: a previous save may have
   // committed chain.json but failed before replacing index.md or every link.
   if (continuity.chain.hops.length > 0) await saveContinuity(continuity)
   const historyWarnings = continuity.chain.historyWarnings ?? []
   for (const warning of historyWarnings) ctx.logger?.warn?.(`session_handoff: ${warning}`)
+  const operation = await admission.begin(directory, agent, forceNew)
   const previousHandoff = existingChainHandoff(continuity, session.id)
   const recordedId = previousHandoff !== undefined && typeof previousHandoff.newSessionId === 'string' && previousHandoff.newSessionId !== ''
     ? previousHandoff.newSessionId
@@ -1239,16 +1229,18 @@ async function performHandoff(options) {
         await saveContinuity(continuity)
       }
     }
-    if (continuity.recovered) {
+    if (continuity.recovered || (operation.targetSessionId === recordedId && operation.promptAccepted !== true)) {
       const recoveredHop = continuity.chain.hops.find(hop => hop.sequence === previousHandoff.sequence)
       const previousHop = continuity.chain.hops.find(hop => hop.sequence === recoveredHop.parentHop)
-      const continuation = buildContinuationPrompt({
+      const continuation = operation.continuation ?? buildContinuationPrompt({
         handoffPath: previousHandoff.path, transcriptPath: previousHandoff.transcriptPath,
         summary, nextPrompt, config,
         continuity: { ...continuity, id: continuity.chain.id, title: continuity.chain.title, sequence: recoveredHop.sequence, previousHop, historyWarnings },
       })
-      await sessionController.prompt({ requestId: randomUUID(), sessionId: recordedId, mode: 'queue', content: [{ type: 'text', text: continuation }] }, exec.signal)
+      await admission.save(directory, operation, { targetSessionId: recordedId, continuation, phase: 'prompting' })
+      await sessionController.prompt({ requestId: operation.promptRequestId, sessionId: recordedId, mode: 'queue', content: [{ type: 'text', text: continuation }] }, exec.signal)
     }
+    await admission.save(directory, operation, { targetSessionId: recordedId, status: 'completed', phase: 'completed', promptAccepted: true })
     if (config.concludeTurn) exec.concludeTurn()
     const message = [
       'Handoff already completed for this Session.',
@@ -1315,6 +1307,10 @@ async function performHandoff(options) {
     : `${hopPrefix}-handoff.md`
   const handoffPath = join(handoffDirectory, handoffFilename)
 
+  // Freeze final child progress only after the native tree teardown barrier.
+  const subagents = await collectSubagents(ctx, session, config)
+  const subagentStats = subagentCounters(subagents, config)
+
   let transcriptPath
   if (config.transcript) {
     try {
@@ -1328,13 +1324,28 @@ async function performHandoff(options) {
     }
   }
 
-  const subagents = await collectSubagents(ctx, session, config, exec.agent)
-  const subagentStats = subagentCounters(subagents, config)
-
   const titlePlan = handoffTitle(ctx, session, continuity, sequence)
 
-  const markdown = buildHandoffMarkdown({ args: normalized, session, cwd, now, config, state, transcriptPath, preset: requestedPreset, subagents, continuity: continuityInfo })
+  const archivePath = admission.paths(directory, session.id).archive
+  const safeNormalized = { ...normalized, decisions: [...normalized.decisions, `Old subagent tree stop confirmed. Late child messages are archived by native message id at ${archivePath}; they are not forwarded automatically. The old live root cannot start or resume subagents.`] }
+  const markdown = buildHandoffMarkdown({ args: safeNormalized, session, cwd, now, config, state, transcriptPath, preset: requestedPreset, subagents, continuity: continuityInfo })
   await writeFile(handoffPath, markdown, 'utf8')
+  const continuation = buildContinuationPrompt({
+    handoffPath,
+    summary: normalized.summary,
+    nextPrompt: normalized.nextPrompt,
+    config,
+    transcriptPath,
+    subagents,
+    continuity: continuityInfo,
+  })
+  // A replacement has its own create/prompt receipts. Never let the deleted
+  // predecessor's target or prompt acceptance confirm this new intent.
+  await admission.save(directory, operation, {
+    ...(operation.targetSessionId ? { operationId: randomUUID(), promptRequestId: randomUUID() } : {}),
+    status: 'preparing', phase: 'creating', handoffPath,
+    targetSessionId: undefined, continuation, promptAccepted: false,
+  })
   await reserveContinuityHop(continuity, {
     sequence, parentHop: continuity.parentHop, sourceSessionId: session.id,
     createdAt: now.toISOString(), handoffPath, transcriptPath: transcriptPath ?? null,
@@ -1386,6 +1397,8 @@ async function performHandoff(options) {
     }
   }
 
+  // Commit the create receipt before any fallible title/index/prompt operation.
+  await admission.save(directory, operation, { targetSessionId: created.sessionId, phase: 'created' })
   try {
     await writeFile(handoffPath, `${markdown.trimEnd()}\n\n- ${labels.newSession}: \`${created.sessionId}\`\n`, 'utf8')
   } catch (error) {
@@ -1414,19 +1427,11 @@ async function performHandoff(options) {
     }
   }
 
-  const continuation = buildContinuationPrompt({
-    handoffPath,
-    summary: normalized.summary,
-    nextPrompt: normalized.nextPrompt,
-    config,
-    transcriptPath,
-    subagents,
-    continuity: continuityInfo,
-  })
+  await admission.save(directory, operation, { phase: 'prompting' })
   try {
     await sessionController.prompt(
       {
-        requestId: randomUUID(),
+        requestId: operation.promptRequestId,
         sessionId: created.sessionId,
         mode: 'queue',
         content: [{ type: 'text', text: continuation }],
@@ -1436,6 +1441,8 @@ async function performHandoff(options) {
   } catch (error) {
     throw new Error(`The fresh Session ${created.sessionId} was created, but the continuation prompt was rejected: ${String(error)}. The handoff document is at ${handoffPath}.`)
   }
+
+  await admission.save(directory, operation, { status: 'completed', phase: 'completed', promptAccepted: true })
 
   if (config.concludeTurn) exec.concludeTurn()
 
@@ -1451,8 +1458,9 @@ async function performHandoff(options) {
     ...(transcriptPath !== undefined ? [`- Full transcript: ${transcriptPath}`] : []),
     ...(continuityInfo !== undefined ? [`- Multi-session task: ${continuityInfo.title} (hop ${String(sequence).padStart(4, '0')})`, `- Chain index: ${continuityInfo.indexPath}`] : []),
     ...(subagentStats.available && subagentStats.total > 0
-      ? [`- Subagents: ${subagentStats.total} tracked, ${subagentStats.running} running, ${subagentStats.interrupted} interrupt requested, ${subagentStats.takeover} handed over`]
+      ? [`- Subagents: ${subagentStats.total} tracked after confirmed tree stop, ${subagentStats.running} running, ${subagentStats.takeover} handed over`]
       : []),
+    `- Late child messages: archived at ${archivePath}; no automatic forwarding`,
     '- Continuation prompt: queued in the new Session',
     ...historyWarnings.map(warning => `- History warning: ${warning}`),
     'Switch to the new Session in the sidebar to continue.',
@@ -1635,6 +1643,7 @@ export function apply(ctx, rawConfig) {
   const config = getConfig()
   const completed = new Map()
   const inFlight = new Map()
+  const admission = createAdmission(getConfig, name => serviceOf(ctx, name), ctx.logger)
   let presets = []
 
   ctx.effect(() => {
@@ -1669,6 +1678,23 @@ export function apply(ctx, rawConfig) {
     }
 
     install('the pressure projection', () => registerProjection(ctx, getConfig, () => presets))
+    let preStepInstalled = false
+    let guardInstalled = false
+    install('the handoff execution gate', () => {
+      const dispose = ctx.on('agent/pre-step', (payload, next) => admission.preStep(payload, next))
+      preStepInstalled = true
+      return dispose
+    })
+    install('the handoff tool guard', () => {
+      const dispose = ctx.tools.guard(execution => admission.guard(execution))
+      guardInstalled = true
+      return dispose
+    })
+    admission.setReady(preStepInstalled && guardInstalled)
+    install('the handoff admission context', () => ctx.systemPrompt.context({
+      name: 'session-handoff-admission', order: 4501,
+      text: context => admission.warning(context?.agent ?? context?.scope),
+    }))
     install('the Session policy section', () => ctx.systemPrompt.section({
       name: 'session-handoff-policy',
       order: 650,
@@ -1693,9 +1719,10 @@ export function apply(ctx, rawConfig) {
         return pressureText(state, assess(state, currentConfig), currentConfig)
       },
     }))
-    install('the session_handoff tool', () => ctx.tools.register(createTool(ctx, config, completed, inFlight)))
+    install('the session_handoff tool', () => ctx.tools.register(createTool(ctx, config, completed, inFlight, admission)))
     return () => {
       stopped = true
+      admission.setReady(false)
       if (presetTimer !== undefined) clearTimeout(presetTimer)
       for (const dispose of disposers.reverse()) {
         try {

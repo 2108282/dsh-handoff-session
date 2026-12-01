@@ -33,8 +33,9 @@
         transcriptReasoning: false
         # Include tool call arguments and tool results (the useful evidence).
         transcriptToolOutput: true
-        # Snapshot the session's subagents at handoff time: off = ignore them,
-        # keep = document only, interrupt = also stop the ones still running.
+        # Safe handoff requires interrupt: drain the exact-root descendant tree
+        # (including starting agents), wait up to 30s, then take the final snapshot.
+        # Legacy off/keep values reject handoff and require an explicit switch.
         subagents: interrupt
         # Append a self-contained resume prompt per unfinished subagent so the
         # fresh Session can respawn it with its own `subagent` tool.

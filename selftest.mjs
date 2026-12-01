@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, Config } from './index.js'
 import { reserveContinuityHop, resolveContinuity } from './continuity.js'
+import { admissionPaths } from './admission.js'
 
 const temp = await mkdtemp(join(tmpdir(), 'session-handoff-test-'))
 const cleanup = []
@@ -29,6 +30,10 @@ const sessionTitles = new Map([['old-session-1', '交接插件维护']])
 const titleOrder = []
 let titleRenameFails = false
 let titleByteLimit = Infinity
+let drainAction
+let failPromptAfterAcceptance = false
+const acceptedPrompts = new Set()
+let promptDeliveries = 0
 // Workspaces the fixture registry reports; a handoff into a subdirectory of one
 // exercises the refused-attach path.
 const workspaces = []
@@ -68,7 +73,7 @@ const session = {
 const subagentLogs = {
   'child-running': [
     { type: 'turn/start', data: { turn: 1 } },
-    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Refactor the parser module.\nYour parent agent id is "session-parent". Before you finish, send your result to that agent with send_message({ agent_id: "session-parent", message: "<self-contained result>" }). The parent shares your workspace but does not automatically receive your transcript.' }] } },
+    { type: 'user/message', data: { source: { kind: 'agent-message', form: 'relay', senderSessionId: 'old-session-1' }, content: [{ type: 'text', text: 'Refactor the parser module.\nYour parent agent id is "session-parent". Before you finish, send your result to that agent with send_message({ agent_id: "session-parent", message: "<self-contained result>" }). The parent shares your workspace but does not automatically receive your transcript.' }] } },
     { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Parser split is done; one edge case still fails.' }] } } },
     { type: 'tool/call', data: { name: 'read' } },
     { type: 'tool/call', data: { name: 'bash' } },
@@ -91,13 +96,20 @@ const interrupted = []
 let subagentAvailable = true
 let subagentReadFails = false
 const subagents = {
+  rootOf(agent) { return agent },
+  async drainDescendants([agent]) {
+    if (drainAction) await drainAction(agent)
+    if (agent.session.id === 'old-session-1') {
+      for (const id of ['child-running', 'grandchild']) interrupted.push({ id, authority: { kind: 'ancestor', agent } })
+    }
+  },
   async listDescendants(rootSessionId) {
-    assert.equal(rootSessionId, 'old-session-1')
+    if (rootSessionId !== 'old-session-1' || !subagentAvailable) return []
     return [
-      { id: 'child-running', createdAt: 1, mode: 'continuable', label: 'builder', kind: 'child', hasChildren: true, parentId: 'old-session-1', depth: 1, activity: 'running' },
+      { id: 'child-running', createdAt: 1, mode: 'continuable', label: 'builder', kind: 'child', hasChildren: true, parentId: 'old-session-1', depth: 1, activity: 'inactive' },
       { id: 'child-done', createdAt: 2, mode: 'continuable', label: 'scribe', kind: 'child', hasChildren: false, parentId: 'old-session-1', depth: 1, activity: 'inactive' },
       { id: 'child-failed', createdAt: 3, mode: 'continuable', kind: 'child', hasChildren: false, parentId: 'old-session-1', depth: 1, activity: 'inactive' },
-      { id: 'grandchild', createdAt: 4, mode: 'continuable', label: 'nested', kind: 'child', hasChildren: false, parentId: 'child-running', depth: 2, activity: 'running' },
+      { id: 'grandchild', createdAt: 4, mode: 'continuable', label: 'nested', kind: 'child', hasChildren: false, parentId: 'child-running', depth: 2, activity: 'inactive' },
     ]
   },
   interrupt(id, authority) {
@@ -106,6 +118,7 @@ const subagents = {
 }
 
 const ctx = {
+  on() { return () => {} },
   effect(setup) {
     const disposer = setup()
     cleanup.push(disposer)
@@ -128,11 +141,12 @@ const ctx = {
       return () => {}
     },
     context(context) {
-      pressureContext = context
+      if (context.name === 'session-handoff-pressure') pressureContext = context
       return () => {}
     },
   },
   tools: {
+    guard() { return () => {} },
     register(definition) {
       tool = definition
       return () => {}
@@ -170,7 +184,7 @@ const ctx = {
   get(name) {
     if (name === 'sessionQuery' && queryAvailable) return ctx.sessionQuery
     if (name === 'sessionPersistence' && persistenceAvailable) return ctx.sessionPersistence
-    if (name === 'subagents' && subagentAvailable) return subagents
+    if (name === 'subagents') return subagents
     // Every other registered service resolves like a real Host would; services
     // switched off above stay absent, which is what the lookup contract means.
     if (name === 'sessionQuery' || name === 'sessionPersistence') return undefined
@@ -208,6 +222,11 @@ const ctx = {
       titleOrder.push(`prompt:${request.sessionId}`)
       assert.equal(signal.aborted, false)
       promptedRequest = request
+      if (!acceptedPrompts.has(request.requestId)) {
+        acceptedPrompts.add(request.requestId)
+        promptDeliveries += 1
+        if (failPromptAfterAcceptance) throw new Error('fixture transport failed after prompt acceptance')
+      }
       return { accepted: true }
     },
   },
@@ -328,13 +347,13 @@ assert.match(markdown, /````text/, 'fence grows past inner backticks')
 
 // Subagents: the running direct child and the failed one are handed over; the
 // completed one is documented but not respawned; the grandchild is not detailed.
-assert.deepEqual(result.subagents, { available: true, total: 3, running: 2, interrupted: 2, takeover: 2, omitted: 0 })
+assert.deepEqual(result.subagents, { available: true, total: 3, running: 0, interrupted: 0, takeover: 2, omitted: 0 })
 assert.match(markdown, /## 子智能体 \(3\/3\)/)
 assert.match(markdown, /Refactor the parser module\./)
 assert.doesNotMatch(markdown, /Your parent agent id/, 'old parent delivery boilerplate is stripped')
 assert.match(markdown, /Write the CHANGELOG entry\./)
 assert.match(markdown, /Parser split is done; one edge case still fails\./)
-assert.match(markdown, /交接时仍在运行/)
+assert.match(markdown, /交接时已停止/)
 assert.match(markdown, /Run the benchmark suite\./)
 assert.doesNotMatch(markdown, /nested work that belongs to its parent/)
 assert.equal(interrupted.length, 2, 'both running descendants were interrupted')
@@ -640,6 +659,100 @@ assert.equal(noRenameApi.status, 'created')
 assert.match(noRenameApi.message, /Title warning: This DSH build has no Session rename API/)
 ctx.sessionController.rename = renameApi
 subagentAvailable = true
+
+// Stop barrier spans pending startups/descendants: no create until it settles.
+let releaseDrain
+let drainEntered
+const enteredDrain = new Promise(resolve => { drainEntered = resolve })
+drainAction = () => new Promise(resolve => { releaseDrain = resolve; drainEntered() })
+const beforeBarrier = createdCount
+const barrierSource = { ...session, id: 'barrier-source' }
+const barrierCall = tool.execute({ summary: 'Wait for all old work.', nextPrompt: 'Continue safely.' }, titleExec(barrierSource))
+await enteredDrain
+assert.equal(createdCount, beforeBarrier)
+releaseDrain()
+await barrierCall
+assert.equal(createdCount, beforeBarrier + 1)
+drainAction = undefined
+
+// A lost prompt response reuses both the target and stable native request id.
+const lostPromptSource = { ...session, id: 'lost-prompt-source' }
+failPromptAfterAcceptance = true
+const beforeLostPrompt = createdCount
+const beforeDelivery = promptDeliveries
+await assert.rejects(() => tool.execute({ summary: 'Lost prompt receipt.', nextPrompt: 'Exactly once continuation.' }, titleExec(lostPromptSource)), /continuation prompt was rejected/)
+const firstRequestId = promptedRequest.requestId
+failPromptAfterAcceptance = false
+const promptRetry = await tool.execute({ summary: 'Retry receipt.', nextPrompt: 'Do not duplicate the task.' }, titleExec(lostPromptSource))
+assert.equal(promptRetry.status, 'reused')
+assert.equal(createdCount, beforeLostPrompt + 1)
+assert.equal(promptedRequest.requestId, firstRequestId)
+assert.equal(promptDeliveries, beforeDelivery + 1)
+assert.match(promptedRequest.content[0].text, /Exactly once continuation/)
+
+// Replacing a deleted target must reset the old target's accepted-prompt flag.
+persistedSessions.delete(promptRetry.newSessionId)
+liveSessions.delete(promptRetry.newSessionId)
+failPromptAfterAcceptance = true
+const beforeReplacement = createdCount
+const beforeReplacementDelivery = promptDeliveries
+await assert.rejects(() => tool.execute({ summary: 'Replace deleted target.', nextPrompt: 'Replacement continuation.' }, titleExec(lostPromptSource)), /continuation prompt was rejected/)
+const replacementRequestId = promptedRequest.requestId
+assert.notEqual(replacementRequestId, firstRequestId)
+failPromptAfterAcceptance = false
+const replacedPromptRetry = await tool.execute({ summary: 'Retry replacement.', nextPrompt: 'Keep original replacement content.' }, titleExec(lostPromptSource))
+assert.equal(replacedPromptRetry.status, 'reused')
+assert.equal(createdCount, beforeReplacement + 1)
+assert.equal(promptedRequest.requestId, replacementRequestId)
+assert.equal(promptDeliveries, beforeReplacementDelivery + 1)
+assert.match(promptedRequest.content[0].text, /Replacement continuation/)
+
+// A prior target receipt from a different intent cannot repair an unknown create.
+const uncertain = await resolveContinuity(legacyDirectory, 'uncertain-replacement', undefined, temp, 'Unknown replacement receipt')
+await mkdir(uncertain.chainDirectory, { recursive: true })
+const uncertainDocument = join(uncertain.chainDirectory, '0001-handoff.md')
+await writeFile(uncertainDocument, '# 会话交接文档\n\nNo create receipt yet.\n')
+await reserveContinuityHop(uncertain, { sequence: 1, parentHop: null, sourceSessionId: 'uncertain-replacement', handoffPath: uncertainDocument, transcriptPath: null, createdAt: new Date().toISOString() })
+await assert.rejects(() => resolveContinuity(legacyDirectory, 'uncertain-replacement', undefined, temp, 'Retry', false, { handoffPath: 'different-old-intent.md', targetSessionId: 'stale-accepted-target' }), /cannot confirm whether the previous create operation/)
+
+// A committed target without stored continuation text must still be seeded on retry.
+const missingContinuationSource = { ...session, id: 'missing-continuation-source' }
+const missingContinuation = await tool.execute({ summary: 'Initial create.', nextPrompt: 'Initial continuation.' }, titleExec(missingContinuationSource))
+const missingStatePath = admissionPaths(legacyDirectory, missingContinuationSource.id).state
+const missingState = JSON.parse(await readFile(missingStatePath, 'utf8'))
+Object.assign(missingState, { status: 'preparing', phase: 'created', promptAccepted: false })
+delete missingState.continuation
+await writeFile(missingStatePath, JSON.stringify(missingState))
+promptedRequest = undefined
+const beforeMissingContinuation = createdCount
+const missingRetry = await tool.execute({ summary: 'Committed create recovery.', nextPrompt: 'Recovered continuation from committed create.' }, titleExec(missingContinuationSource))
+assert.equal(missingRetry.status, 'reused')
+assert.equal(missingRetry.newSessionId, missingContinuation.newSessionId)
+assert.equal(createdCount, beforeMissingContinuation)
+assert.equal(promptedRequest.requestId, missingState.promptRequestId)
+assert.match(promptedRequest.content[0].text, /Recovered continuation from committed create/)
+
+// A failed native teardown never starts a successor, even on an empty retry.
+const failedDrainSource = { ...session, id: 'failed-drain-source' }
+drainAction = async () => { throw new Error('fixture teardown failure') }
+const beforeFailedDrain = createdCount
+await assert.rejects(() => tool.execute({ summary: 'Stop failed.', nextPrompt: 'Must not run.' }, titleExec(failedDrainSource)), /teardown failure/)
+drainAction = undefined
+await assert.rejects(() => tool.execute({ summary: 'Retry failed stop.', nextPrompt: 'Must not run.' }, titleExec(failedDrainSource)), /previous native tree teardown failed/)
+assert.equal(createdCount, beforeFailedDrain)
+
+// Read final progress after the barrier, including a child that finishes there.
+queryAvailable = true
+drainAction = async () => {
+  subagentLogs['child-running'].push(
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Final parser work finished during drain.' }] } } },
+    { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+  )
+}
+const finalSnapshot = await tool.execute({ summary: 'Final progress.', nextPrompt: 'Read final status.', forceNew: true }, titleExec(session))
+assert.match(await readFile(finalSnapshot.handoffPath, 'utf8'), /Final parser work finished during drain/)
+assert.doesNotMatch(promptedRequest.content[0].text, /Refactor the parser module/, 'a child completing at the barrier must not be re-dispatched')
+drainAction = undefined
 
 // Compatibility: a DSH build that exposes only the hard requirements (tools +
 // systemPrompt) must still activate. Missing optional services produce warnings,

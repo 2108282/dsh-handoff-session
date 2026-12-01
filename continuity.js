@@ -136,7 +136,7 @@ function numbered(records) {
 }
 
 /** Automatic for all handoffs; explicit multiSessionTask only names a new chain. */
-export async function resolveContinuity(directory, sessionId, requested, cwd, fallbackTitle, forceNew = false) {
+export async function resolveContinuity(directory, sessionId, requested, cwd, fallbackTitle, forceNew = false, knownReceipt) {
   const title = typeof requested?.title === 'string' ? requested.title.trim() : ''
   if (requested !== undefined && (title === '' || title.length > MAX_TITLE)) {
     throw new Error('session_handoff multiSessionTask requires a title of 1–160 characters')
@@ -166,7 +166,10 @@ export async function resolveContinuity(directory, sessionId, requested, cwd, fa
     const pending = chain.pendingHandoff
     if (pending.sourceSessionId !== sessionId) throw new Error(`session_handoff chain ${chainId} has an unfinished handoff from ${pending.sourceSessionId}; recover that operation first`)
     const document = await readFile(pending.handoffPath, 'utf8')
-    const target = document.trimEnd().split(/\r?\n/u).at(-1)?.match(/^- (?:新会话|New session): `([^`\n]+)`$/u)?.[1]
+    const footerTarget = document.trimEnd().split(/\r?\n/u).at(-1)?.match(/^- (?:新会话|New session): `([^`\n]+)`$/u)?.[1]
+    const knownTarget = knownReceipt?.handoffPath === pending.handoffPath ? knownReceipt.targetSessionId : undefined
+    if (footerTarget && knownTarget && footerTarget !== knownTarget) throw new Error('Conflicting durable handoff create receipts; refusing to guess the successor')
+    const target = footerTarget ?? knownTarget
     if (!target && !forceNew) throw new Error(`session_handoff cannot confirm whether the previous create operation for ${sessionId} completed. The durable handoff intent is at ${pending.handoffPath}; refusing to create a duplicate Session. Inspect it before explicitly using forceNew.`)
     delete chain.pendingHandoff
     if (target) {
