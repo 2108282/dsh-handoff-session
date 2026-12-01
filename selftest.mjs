@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, Config } from './index.js'
+import { reserveContinuityHop, resolveContinuity } from './continuity.js'
 
 const temp = await mkdtemp(join(tmpdir(), 'session-handoff-test-'))
 const cleanup = []
@@ -278,6 +279,8 @@ const result = await tool.execute(
 )
 
 assert.equal(result.status, 'created')
+assert.equal(result.continuity.sequence, 1, 'omitting multiSessionTask still creates an indexed chain')
+assert.ok(result.continuity.indexPath, 'manual and automatic tool calls use the same automatic chain path')
 assert.equal(result.newSessionId, 'new-session-1')
 assert.ok(result.transcriptPath, 'transcript sidecar path returned')
 assert.equal(concluded, true)
@@ -505,6 +508,59 @@ const repeatedChainHop = await tool.execute(
 )
 assert.equal(repeatedChainHop.status, 'reused', 'a repeated handoff in one linked Session remains idempotent')
 assert.equal(repeatedChainHop.continuity.sequence, 2)
+
+// Exercise the complete tool path for the user's original failure: ordinary
+// A -> B followed by an undeclared manual handoff B -> C must yield two hops.
+const legacyDirectory = join(temp, '.dsh', 'handoffs')
+const legacyPath = join(legacyDirectory, 'handoff-before-automatic-chains.md')
+const legacyBody = `# 会话交接文档\n\n- 创建时间: 2026-12-01T00:00:00.000Z\n- 来源会话: \`legacy-A\`\n- 工作目录: \`${temp}\`\n\n## 当前状态\n旧阶段\n\n## 继续指令\n\`\`\`text\n继续\n\`\`\`\n\n- 新会话: \`legacy-B\`\n`
+await mkdir(legacyDirectory, { recursive: true })
+await writeFile(legacyPath, legacyBody)
+const beforeLegacyCreate = createdCount
+const migratedCall = await tool.execute(
+  { summary: 'Manual handoff after an ordinary legacy handoff.', nextPrompt: 'Continue indexed work.' },
+  { agent: { session: { ...session, id: 'legacy-B' } }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(createdCount, beforeLegacyCreate + 1)
+assert.equal(migratedCall.continuity.sequence, 2)
+assert.ok(promptedRequest.content[0].text.includes(legacyPath))
+assert.equal(await readFile(legacyPath, 'utf8'), legacyBody)
+const migratedManifestPath = join(legacyDirectory, 'chains', migratedCall.continuity.id, 'chain.json')
+const migratedManifest = JSON.parse(await readFile(migratedManifestPath, 'utf8'))
+assert.deepEqual(migratedManifest.hops.map(hop => hop.sourceSessionId), ['legacy-A', 'legacy-B'])
+
+// Numbered files retained by a migration are never overwritten by a new hop.
+const collisionPath = join(legacyDirectory, 'chains', migratedCall.continuity.id, '0003-handoff.md')
+await writeFile(collisionPath, 'original retained file')
+const collisionCall = await tool.execute(
+  { summary: 'Continue the migrated chain.', nextPrompt: 'Next phase.' },
+  { agent: { session: { ...session, id: migratedCall.newSessionId } }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(collisionCall.continuity.sequence, 3)
+assert.notEqual(collisionCall.handoffPath, collisionPath)
+assert.equal(await readFile(collisionPath, 'utf8'), 'original retained file')
+
+// A durable pending intent and recorded create result survive a failed final
+// index save: retry reuses the target and seeds it instead of calling create.
+const pendingContinuity = await resolveContinuity(legacyDirectory, 'pending-source', undefined, temp, 'Recover interrupted handoff')
+await mkdir(pendingContinuity.chainDirectory, { recursive: true })
+const pendingDocument = join(pendingContinuity.chainDirectory, '0001-handoff.md')
+await writeFile(pendingDocument, '# 会话交接文档\n\n- 新会话: `pending-target`\n')
+await reserveContinuityHop(pendingContinuity, {
+  sequence: 1, parentHop: null, sourceSessionId: 'pending-source',
+  handoffPath: pendingDocument, transcriptPath: null, createdAt: new Date().toISOString(),
+})
+persistedSessions.add('pending-target')
+liveSessions.add('pending-target')
+const beforePendingCreate = createdCount
+const pendingCall = await tool.execute(
+  { summary: 'Recover interrupted handoff.', nextPrompt: 'Resume from the durable handoff.' },
+  { agent: { session: { ...session, id: 'pending-source' } }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(pendingCall.status, 'reused')
+assert.equal(pendingCall.newSessionId, 'pending-target')
+assert.equal(promptedRequest.sessionId, 'pending-target')
+assert.equal(createdCount, beforePendingCreate, 'recovery must not create another successor')
 subagentAvailable = true
 
 // Compatibility: a DSH build that exposes only the hard requirements (tools +

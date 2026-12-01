@@ -15,10 +15,11 @@
  * sends a handoff request without the user copying any prompt.
  */
 
-import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import Schema from '@deepseek-ai/schemastery'
+import { existingChainHandoff, persistContinuityHop, reserveContinuityHop, resolveContinuity, saveContinuity, withContinuityLock } from './continuity.js'
 
 const PROJECTION_KEY = 'sessionHandoffPressure'
 const TOOL_NAME = 'session_handoff'
@@ -337,7 +338,7 @@ Before calling, fill the handoff completely: goal, current state, completed work
 
 \`session_handoff\` writes a Markdown handoff plus a searchable transcript sidecar, opens a fresh Session in the same working directory, sends the continuation prompt, and ends this turn. The fresh Session reads the handoff first and greps the transcript only when a detail is missing. After it returns successfully, stop: the new Session has already started. Do not call it mid-step, do not call it for a trivial session, and never call it from a subagent Session.
 
-When the user explicitly declares that work should span multiple Sessions, set \`multiSessionTask: { title: "..." }\` on the first handoff. Later Sessions in that chain are recognized automatically; omit this field so they continue the existing chain. The fresh Session receives a chain index and file paths, not automatic @ references; it should read prior handoff/transcript files only when needed.
+Every handoff, including a manual request, automatically creates or continues a file-based handoff chain. \`multiSessionTask: { title: "..." }\` is optional and only supplies a title when creating a chain; omitting it never disables indexing. Existing unindexed handoffs are linked only through exact source/target Session ids. The fresh Session receives a chain index and file paths, not automatic @ references; it should read prior handoff/transcript files only when needed. Report any history-recovery warnings instead of claiming the chain covers all history.
 
 When the handoff request names a next-Session mode (for example \`agentPreset: "ptc"\`), pass that exact id as the \`agentPreset\` argument. Omit \`agentPreset\` only when the request says to inherit the current mode.
 
@@ -801,6 +802,9 @@ function buildHandoffMarkdown(options) {
 
 function continuityPromptNote(continuity, language) {
   if (continuity === undefined) return ''
+  const warningNote = continuity.historyWarnings?.length
+    ? `\n${language === 'en' ? 'History recovery is incomplete; do not claim full coverage:' : '历史回溯存在以下限制，不要声称索引已覆盖全部历史：'}\n${continuity.historyWarnings.map(warning => `- ${warning}`).join('\n')}`
+    : ''
   const previous = continuity.previousHop === undefined
     ? (language === 'en' ? 'There is no earlier hop in this chain.' : '这是任务链的第一轮。')
     : [
@@ -812,9 +816,9 @@ function continuityPromptNote(continuity, language) {
         : `上一轮转录：${continuity.previousHop.transcriptPath}`]),
     ].join('\n')
   if (language === 'en') {
-    return `\n\n## Multi-session task\nThis is hop ${String(continuity.sequence).padStart(4, '0')} of ${JSON.stringify(continuity.title)}. This is a file-based handoff chain; do not try to @-reference old Sessions. Read the chain index to locate earlier handoffs and transcripts:\n${continuity.indexPath}\n${previous}\nRead the current handoff first. Treat earlier records as background; continue from the current Remaining section. Only read or grep earlier transcripts when a specific detail is missing, and do not load them whole.`
+    return `\n\n## Multi-session task\nThis is hop ${String(continuity.sequence).padStart(4, '0')} of ${JSON.stringify(continuity.title)}. This is a file-based handoff chain; do not try to @-reference old Sessions. Read the chain index to locate earlier handoffs and transcripts:\n${continuity.indexPath}\n${previous}${warningNote}\nRead the current handoff first. Treat earlier records as background; continue from the current Remaining section. Only read or grep earlier transcripts when a specific detail is missing, and do not load them whole.`
   }
-  return `\n\n## 跨 Session 任务\n这是任务“${continuity.title}”的第 ${String(continuity.sequence).padStart(4, '0')} 轮。此任务通过文件交接链延续，不需要、也不要自动 @ 引用旧 Session。请阅读任务链索引以找到前轮交接文档和转录：\n${continuity.indexPath}\n${previous}\n先读本轮交接文档；以上历史文件仅作背景，以本轮“待办”和当前工作区状态为准。只有缺少具体细节时才按需 read/grep 对应旧 transcript，不要整份读入上下文。`
+  return `\n\n## 跨 Session 任务\n这是任务“${continuity.title}”的第 ${String(continuity.sequence).padStart(4, '0')} 轮。此任务通过文件交接链延续，不需要、也不要自动 @ 引用旧 Session。请阅读任务链索引以找到前轮交接文档和转录：\n${continuity.indexPath}\n${previous}${warningNote}\n先读本轮交接文档；以上历史文件仅作背景，以本轮“待办”和当前工作区状态为准。只有缺少具体细节时才按需 read/grep 对应旧 transcript，不要整份读入上下文。`
 }
 
 /** Build the first user message for the fresh Session. */
@@ -905,179 +909,6 @@ function workspaceFor(ctx, cwd) {
   }
 }
 
-/** Find an already-written handoff for this source Session after a Host restart. */
-async function findExistingHandoff(directory, sessionId, labels) {
-  try {
-    const entries = await readdir(directory, { withFileTypes: true })
-    const needles = [
-      `- ${labels.fromSession}: \`${sessionId}\``,
-      `- ${LABELS.zh.fromSession}: \`${sessionId}\``,
-      `- ${LABELS.en.fromSession}: \`${sessionId}\``,
-    ]
-    const newSessionLabels = [labels.newSession, LABELS.zh.newSession, LABELS.en.newSession].filter(Boolean)
-    const names = entries
-      .filter((entry) => entry.isFile() && entry.name.endsWith('.md') && !entry.name.endsWith('.transcript.md'))
-      .map((entry) => entry.name)
-      .sort()
-      .reverse()
-    for (const name of names) {
-      const path = join(directory, name)
-      const text = await readFile(path, 'utf8')
-      if (!needles.some((needle) => text.includes(needle))) continue
-      let newSessionId
-      for (const label of newSessionLabels) {
-        const match = text.match(new RegExp(`^- ${label}: \`([^\`]+)\``, 'm'))
-        if (match) {
-          newSessionId = match[1]
-          break
-        }
-      }
-      const transcriptSection = text.split(/^## (?:完整转录|Full transcript)$/m)[1] ?? ''
-      const transcriptMatch = transcriptSection.match(/`([^`\n]+\.transcript\.md)`/)
-      return { path, newSessionId, transcriptPath: transcriptMatch?.[1] }
-    }
-  } catch {
-    // Directory missing or unreadable: treat as no previous handoff.
-  }
-  return undefined
-}
-
-const MAX_CONTINUITY_TITLE_CHARS = 160
-
-/** Return a stable, path-safe link filename for one opaque Session id. */
-function sessionLinkPath(chainsDirectory, sessionId) {
-  const digest = createHash('sha256').update(String(sessionId)).digest('hex')
-  return join(chainsDirectory, 'sessions', `${digest}.json`)
-}
-
-/** Atomically replace one UTF-8 text file through a sibling temporary file. */
-async function writeTextAtomic(path, text) {
-  const temporary = `${path}.${randomUUID()}.tmp`
-  try {
-    await writeFile(temporary, text, { encoding: 'utf8', flag: 'wx' })
-    await rename(temporary, path)
-  } catch (error) {
-    try { await unlink(temporary) } catch {}
-    throw error
-  }
-}
-
-/** Read the chain linked to this Session, or initialize a chain when declared. */
-async function resolveContinuity(directory, sessionId, requested) {
-  const requestedTitle = typeof requested?.title === 'string' ? requested.title.trim() : ''
-  if (requested !== undefined && requestedTitle === '') {
-    throw new Error('session_handoff multiSessionTask requires a non-empty title')
-  }
-  if (requestedTitle.length > MAX_CONTINUITY_TITLE_CHARS) {
-    throw new Error(`session_handoff multiSessionTask title must be ${MAX_CONTINUITY_TITLE_CHARS} characters or fewer`)
-  }
-
-  const chainsDirectory = join(directory, 'chains')
-  const linkPath = sessionLinkPath(chainsDirectory, sessionId)
-  let link
-  try {
-    link = JSON.parse(await readFile(linkPath, 'utf8'))
-  } catch (error) {
-    if (error?.code !== 'ENOENT') {
-      throw new Error(`session_handoff could not read the multi-Session link for ${sessionId}: ${String(error)}`)
-    }
-  }
-
-  if (link !== undefined) {
-    if (link?.version !== 1 || typeof link.chainId !== 'string' || !/^[0-9a-f-]{36}$/u.test(link.chainId)
-      || !Number.isSafeInteger(link.hop) || link.hop < 1) {
-      throw new Error(`session_handoff found an invalid multi-Session link for ${sessionId}: ${linkPath}`)
-    }
-    const chainDirectory = join(chainsDirectory, link.chainId)
-    let chain
-    try {
-      chain = JSON.parse(await readFile(join(chainDirectory, 'chain.json'), 'utf8'))
-    } catch (error) {
-      throw new Error(`session_handoff could not read chain ${link.chainId}: ${String(error)}`)
-    }
-    if (chain?.version !== 1 || chain.id !== link.chainId || !Array.isArray(chain.hops)) {
-      throw new Error(`session_handoff found an invalid chain manifest for ${link.chainId}`)
-    }
-    return {
-      chain,
-      chainDirectory,
-      chainsDirectory,
-      indexPath: join(chainDirectory, 'index.md'),
-      link,
-      parentHop: link.hop,
-    }
-  }
-
-  if (requestedTitle === '') return undefined
-  const chainId = randomUUID()
-  const chainDirectory = join(chainsDirectory, chainId)
-  const now = new Date().toISOString()
-  return {
-    chain: { version: 1, id: chainId, title: requestedTitle, createdAt: now, updatedAt: now, hops: [] },
-    chainDirectory,
-    chainsDirectory,
-    indexPath: join(chainDirectory, 'index.md'),
-    link: undefined,
-    parentHop: null,
-  }
-}
-
-/** Format a single, human-readable index of a chain's ordered handoffs. */
-function chainIndexMarkdown(chain) {
-  const plain = value => String(value ?? '').replace(/[\r\n\t]+/gu, ' ').replace(/`/gu, '\\`')
-  const lines = [
-    `# 跨 Session 任务：${plain(chain.title)}`,
-    '',
-    `- 链 ID：\`${chain.id}\``,
-    `- 创建时间：${chain.createdAt}`,
-    `- 最近更新：${chain.updatedAt}`,
-    '',
-    '| 顺序 | 来源 Session | 新 Session | 上一轮 | 交接文档 | 转录 |',
-    '|---:|---|---|---:|---|---|',
-  ]
-  for (const hop of [...chain.hops].sort((a, b) => a.sequence - b.sequence)) {
-    const transcript = hop.transcriptPath === null ? '（未生成）' : `\`${plain(hop.transcriptPath)}\``
-    const parent = hop.parentHop === null ? '—' : String(hop.parentHop).padStart(4, '0')
-    lines.push(
-      `| ${String(hop.sequence).padStart(4, '0')} | \`${plain(hop.sourceSessionId)}\` | \`${plain(hop.targetSessionId)}\` | ${parent} | \`${plain(hop.handoffPath)}\` | ${transcript} |`,
-    )
-  }
-  lines.push('', '按顺序查看交接；旧 transcript 仅在当前 handoff 缺少细节时按需 read/grep，不要整份载入上下文。', '')
-  return lines.join('\n')
-}
-
-/** Resolve a previous chain handoff by source Session id for idempotent retries. */
-function existingChainHandoff(continuity, sourceSessionId) {
-  if (continuity === undefined) return undefined
-  const hop = [...continuity.chain.hops]
-    .filter(item => item.sourceSessionId === sourceSessionId)
-    .sort((a, b) => b.sequence - a.sequence)[0]
-  if (hop === undefined) return undefined
-  return {
-    path: hop.handoffPath,
-    newSessionId: hop.targetSessionId,
-    transcriptPath: hop.transcriptPath ?? undefined,
-    continuity,
-    sequence: hop.sequence,
-  }
-}
-
-/** Persist one completed chain hop and make both Session ids discover the chain. */
-async function persistContinuityHop(continuity, hop) {
-  const chain = {
-    ...continuity.chain,
-    updatedAt: hop.createdAt,
-    hops: [...continuity.chain.hops, hop],
-  }
-  await mkdir(join(continuity.chainsDirectory, 'sessions'), { recursive: true })
-  await writeTextAtomic(join(continuity.chainDirectory, 'chain.json'), `${JSON.stringify(chain, null, 2)}\n`)
-  await writeTextAtomic(continuity.indexPath, chainIndexMarkdown(chain))
-  const link = JSON.stringify({ version: 1, chainId: chain.id, hop: hop.sequence })
-  await writeTextAtomic(sessionLinkPath(continuity.chainsDirectory, hop.sourceSessionId), `${link}\n`)
-  await writeTextAtomic(sessionLinkPath(continuity.chainsDirectory, hop.targetSessionId), `${link}\n`)
-  return chain
-}
-
 /** Decide whether the Session recorded by a previous handoff is still reusable.
  *
  * A Session whose stored log was deleted can stay attached to this process for
@@ -1130,7 +961,7 @@ function createTool(ctx, config, completed, inFlight) {
   return {
     name: TOOL_NAME,
     description:
-      'Create a durable handoff and continue the work in a fresh Session. Call this once, only at a clean checkpoint, when the <session-pressure> block reports level recommended or urgent. It writes a Markdown handoff plus a searchable transcript sidecar, snapshots this Session\'s subagents (optionally interrupting the ones still running, per config), opens a new Session in the same workspace, sends the continuation prompt with self-contained subagent resume prompts, and ends this turn. The new Session cannot see this conversation, so every argument must be self-contained. For an explicitly declared multi-Session task, provide multiSessionTask.title on its first handoff; subsequent Sessions are linked automatically and receive the chain index and prior file paths.',
+      'Create a durable handoff and continue the work in a fresh Session. Use a clean checkpoint when requested by the user or when session pressure is recommended/urgent. Every handoff automatically creates or continues a file-based chain, including manual handoffs; matching legacy predecessors are recovered by exact Session ids. It writes a Markdown handoff and searchable transcript, snapshots subagents, opens and prompts a fresh Session, then ends this turn. The new Session cannot see this conversation: supply self-contained state and instructions. multiSessionTask.title optionally names a new chain; omitting it never disables indexing. Report any history-recovery warnings.',
     parameters: {
       type: 'object',
       properties: {
@@ -1143,12 +974,12 @@ function createTool(ctx, config, completed, inFlight) {
           properties: {
             title: {
               type: 'string',
-              description: 'Stable, human-readable title for a task explicitly declared to span multiple Sessions. Set only on the first handoff; later Sessions are recognized automatically.',
+              description: 'Optional human-readable title for a new handoff chain. Existing chains keep their title; later Sessions are recognized automatically.',
             },
           },
           required: ['title'],
           additionalProperties: false,
-          description: 'Opt in to a cross-Session handoff chain. Omit for ordinary handoffs and on later hops in an existing chain.',
+          description: 'Optionally name a new chain. Every handoff creates or continues a chain even when this field is omitted.',
         },
         summary: {
           type: 'string',
@@ -1259,7 +1090,9 @@ function createTool(ctx, config, completed, inFlight) {
       const running = inFlight.get(session.id)
       if (running !== undefined) return await running
 
-      const operation = performHandoff({ ctx, config, session, args, exec })
+      const cwd = session.header.cwd ?? process.cwd()
+      const directory = isAbsolute(config.handoffDir) ? config.handoffDir : join(cwd, config.handoffDir)
+      const operation = withContinuityLock(directory, () => performHandoff({ ctx, config, session, args, exec }))
       inFlight.set(session.id, operation)
       try {
         const result = await operation
@@ -1328,10 +1161,13 @@ async function performHandoff(options) {
   }
 
   const directory = isAbsolute(config.handoffDir) ? config.handoffDir : join(cwd, config.handoffDir)
-  const continuity = await resolveContinuity(directory, session.id, args?.multiSessionTask)
-  const previousHandoff = continuity === undefined
-    ? await findExistingHandoff(directory, session.id, labels)
-    : existingChainHandoff(continuity, session.id)
+  const continuity = await resolveContinuity(directory, session.id, args?.multiSessionTask, cwd, normalized.goal?.trim() || summary, forceNew)
+  // Rebuild the derived index/links on retries too: a previous save may have
+  // committed chain.json but failed before replacing index.md or every link.
+  if (continuity.chain.hops.length > 0) await saveContinuity(continuity)
+  const historyWarnings = continuity.chain.historyWarnings ?? []
+  for (const warning of historyWarnings) ctx.logger?.warn?.(`session_handoff: ${warning}`)
+  const previousHandoff = existingChainHandoff(continuity, session.id)
   const recordedId = previousHandoff !== undefined && typeof previousHandoff.newSessionId === 'string' && previousHandoff.newSessionId !== ''
     ? previousHandoff.newSessionId
     : undefined
@@ -1343,6 +1179,16 @@ async function performHandoff(options) {
     }
   }
   if (previousHandoff !== undefined && recordedId !== undefined && !forceNew && previousTarget?.durable === true) {
+    if (continuity.recovered) {
+      const recoveredHop = continuity.chain.hops.find(hop => hop.sequence === previousHandoff.sequence)
+      const previousHop = continuity.chain.hops.find(hop => hop.sequence === recoveredHop.parentHop)
+      const continuation = buildContinuationPrompt({
+        handoffPath: previousHandoff.path, transcriptPath: previousHandoff.transcriptPath,
+        summary, nextPrompt, config,
+        continuity: { ...continuity, id: continuity.chain.id, title: continuity.chain.title, sequence: recoveredHop.sequence, previousHop, historyWarnings },
+      })
+      await sessionController.prompt({ requestId: randomUUID(), sessionId: recordedId, mode: 'queue', content: [{ type: 'text', text: continuation }] }, exec.signal)
+    }
     if (config.concludeTurn) exec.concludeTurn()
     const message = [
       'Handoff already completed for this Session.',
@@ -1350,6 +1196,7 @@ async function performHandoff(options) {
       `- Handoff document: ${previousHandoff.path}`,
       ...(previousHandoff.transcriptPath !== undefined ? [`- Full transcript: ${previousHandoff.transcriptPath}`] : []),
       ...(continuity !== undefined ? [`- Multi-session task: ${continuity.chain.title} (hop ${String(previousHandoff.sequence).padStart(4, '0')})`, `- Chain index: ${continuity.indexPath}`] : []),
+      ...historyWarnings.map(warning => `- History warning: ${warning}`),
       'Switch to the new Session in the sidebar to continue.',
     ].join('\n')
     return {
@@ -1380,13 +1227,25 @@ async function performHandoff(options) {
       sequence,
       indexPath: continuity.indexPath,
       previousHop,
+      historyWarnings,
     }
     handoffDirectory = continuity.chainDirectory
   }
   await mkdir(handoffDirectory, { recursive: true })
   const stamp = now.toISOString().replace(/[:.]/g, '-')
   const safeSession = session.id.slice(-8).replace(/[^a-zA-Z0-9_-]/g, '') || 'session'
-  const hopPrefix = continuity === undefined ? undefined : String(sequence).padStart(4, '0')
+  // Imported old chain records keep their paths. Do not overwrite an original
+  // numbered document when a predecessor import has changed the index order.
+  let hopPrefix = String(sequence).padStart(4, '0')
+  for (const suffix of ['-handoff.md', '-transcript.md']) {
+    try {
+      await stat(join(handoffDirectory, `${hopPrefix}${suffix}`))
+      hopPrefix = `${String(sequence).padStart(4, '0')}-${randomUUID()}`
+      break
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
+  }
   const transcriptFilename = continuity === undefined
     ? `handoff-${stamp}-${safeSession}.transcript.md`
     : `${hopPrefix}-transcript.md`
@@ -1413,6 +1272,10 @@ async function performHandoff(options) {
 
   const markdown = buildHandoffMarkdown({ args: normalized, session, cwd, now, config, state, transcriptPath, preset: requestedPreset, subagents, continuity: continuityInfo })
   await writeFile(handoffPath, markdown, 'utf8')
+  await reserveContinuityHop(continuity, {
+    sequence, parentHop: continuity.parentHop, sourceSessionId: session.id,
+    createdAt: now.toISOString(), handoffPath, transcriptPath: transcriptPath ?? null,
+  })
 
   let created
   let presetDropped = false
@@ -1519,6 +1382,7 @@ async function performHandoff(options) {
       ? [`- Subagents: ${subagentStats.total} tracked, ${subagentStats.running} running, ${subagentStats.interrupted} interrupt requested, ${subagentStats.takeover} handed over`]
       : []),
     '- Continuation prompt: queued in the new Session',
+    ...historyWarnings.map(warning => `- History warning: ${warning}`),
     'Switch to the new Session in the sidebar to continue.',
   ].join('\n')
   return {

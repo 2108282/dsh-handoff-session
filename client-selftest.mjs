@@ -84,6 +84,8 @@ if (!Array.isArray(moduleFace.inject) || !moduleFace.inject.includes('slots')) {
 let registration
 let configRegistration
 let uiWorkspaceService
+let language = 'zh'
+const translations = new Map()
 const sessionsService = { async refresh() {} }
 const disposed = []
 const ctx = {
@@ -93,8 +95,11 @@ const ctx = {
     return () => {}
   },
   locale: {
-    bind: () => undefined,
-    register: () => () => {},
+    bind: (namespace) => (key) => translations.get(`${namespace}:${language}`)?.[key],
+    register(namespace, locale, dictionary) {
+      translations.set(`${namespace}:${locale}`, dictionary)
+      return () => translations.delete(`${namespace}:${locale}`)
+    },
   },
   slots: {
     inject(name, factory) {
@@ -257,29 +262,114 @@ if (typeof draft !== 'string' || !draft.includes('agentPreset: "ptc"')) {
   throw new Error(`handoff draft did not carry the chosen preset: ${String(draft)}`)
 }
 
+// Both built-in languages carry the full checkpoint/continuation contract. The
+// chain protocol is shared with the send-time fallback and appears only once.
+function assertChainInstruction(prompt, locale) {
+  const instruction = translations.get(`session-handoff:${locale}`)?.handoffChainPrompt
+  if (typeof instruction !== 'string' || instruction === '') throw new Error(`missing ${locale} chain instruction`)
+  if (prompt.split(instruction).length !== 2) throw new Error(`expected one ${locale} chain instruction: ${prompt}`)
+}
+for (const locale of ['zh', 'en']) {
+  const dictionary = translations.get(`session-handoff:${locale}`)
+  for (const field of ['reason', 'goal', 'summary', 'completed', 'remaining', 'decisions', 'files', 'verification', 'nextPrompt']) {
+    if (!dictionary.handoffPrompt.includes(field)) throw new Error(`${locale} built-in prompt missing ${field}`)
+  }
+  const chainRequirements = locale === 'zh'
+    ? ['自动建立或沿用交接链', '无需为此传入 multiSessionTask', '先读本轮交接文档', '按 Session 关系按需检索历史']
+    : ['automatically starts or continues the handoff chain', 'without requiring multiSessionTask', 'read this handoff document first', 'by Session relationship only for missing details']
+  if (chainRequirements.some((text) => !dictionary.handoffChainPrompt.includes(text))) {
+    throw new Error(`${locale} chain instruction must explain automatic chains and document-first history retrieval`)
+  }
+  if (locale === 'zh' && (!dictionary.handoffPrompt.includes('安全检查点') || !dictionary.handoffPrompt.includes('半完成') || !dictionary.handoffChainPrompt.includes('按 Session 关系按需检索历史'))) {
+    throw new Error('Chinese default must preserve checkpoint safety and on-demand Session history retrieval')
+  }
+  if (locale === 'en' && (!dictionary.handoffPrompt.includes('safe checkpoint') || !dictionary.handoffPrompt.includes('half-applied') || !dictionary.handoffChainPrompt.includes('by Session relationship only for missing details'))) {
+    throw new Error('English default must preserve checkpoint safety and on-demand Session history retrieval')
+  }
+  language = locale
+  let builtinDraft
+  stateQueue.push(true, false, '')
+  const builtinExpanded = render({ inputActions: { setDraft: (value) => { builtinDraft = value }, submit() {} } })
+  findPrimary(builtinExpanded).props.onClick()
+  assertChainInstruction(builtinDraft, locale)
+  if (builtinDraft !== dictionary.handoffPrompt
+    .replaceAll('{pct}', '62%').replaceAll('{turn}', '21').replaceAll('{step}', '520')
+    .replaceAll('{level}', dictionary.recommended)) {
+    throw new Error(`${locale} default must be sent without an extra chain paragraph`)
+  }
+}
+language = 'zh'
+
 // The handoff instruction itself is customisable. A saved edit on this device
 // wins over the built-in wording and over the Host config.
 const PROMPT_KEY = 'dsh-handoff-session.handoffPrompt'
-store.set(PROMPT_KEY, '自定义：等级 {level}，上下文 {pct}，第 {turn} 轮第 {step} 步')
+const savedCustomPrompt = '自定义：等级 {level}，上下文 {pct}，第 {turn} 轮第 {step} 步'
+store.set(PROMPT_KEY, savedCustomPrompt)
 let customDraft
 stateQueue.push(true, false, '')
-const customExpanded = render({ inputActions: { setDraft: (value) => { customDraft = value }, submit() {} } })
+const customExpanded = render({
+  useProjection: () => ({ ...view, handoffPrompt: 'Host wording must not override this device' }),
+  inputActions: { setDraft: (value) => { customDraft = value }, submit() {} },
+})
 findPrimary(customExpanded).props.onClick()
 if (typeof customDraft !== 'string' || !customDraft.startsWith('自定义：等级 建议交接，上下文 62%，第 21 轮第 520 步')) {
   throw new Error(`custom prompt was not used: ${String(customDraft)}`)
 }
+assertChainInstruction(customDraft, 'zh')
+if (customDraft.includes('Host wording') || store.get(PROMPT_KEY) !== savedCustomPrompt) throw new Error('sending must preserve the local prompt and its precedence over Host config')
+findPrimary(customExpanded).props.onClick()
+assertChainInstruction(customDraft, 'zh')
 store.delete(PROMPT_KEY)
 
 // Without a saved edit the Host config wording is used, still with placeholders.
 let configDraft
+const configuredView = { ...view, handoffPrompt: 'CFG {pct} / {turn}' }
 stateQueue.push(true, false, '')
 const configExpanded = render({
-  useProjection: () => ({ ...view, handoffPrompt: 'CFG {pct} / {turn}' }),
+  useProjection: () => configuredView,
   inputActions: { setDraft: (value) => { configDraft = value }, submit() {} },
 })
 findPrimary(configExpanded).props.onClick()
 if (typeof configDraft !== 'string' || !configDraft.startsWith('CFG 62% / 21')) {
   throw new Error(`configured prompt was not used: ${String(configDraft)}`)
+}
+assertChainInstruction(configDraft, 'zh')
+if (configuredView.handoffPrompt !== 'CFG {pct} / {turn}' || store.has(PROMPT_KEY)) throw new Error('sending must not change Host wording or create a local override')
+
+// The send-time fallback also follows the selected language for overrides.
+language = 'en'
+for (const source of ['custom', 'config']) {
+  const override = 'Keep this override {pct}.'
+  if (source === 'custom') store.set(PROMPT_KEY, override)
+  stateQueue.push(true, false, '')
+  let englishDraft
+  const englishExpanded = render({
+    useProjection: () => ({ ...view, handoffPrompt: source === 'config' ? override : '' }),
+    inputActions: { setDraft: (value) => { englishDraft = value }, submit() {} },
+  })
+  findPrimary(englishExpanded).props.onClick()
+  if (!englishDraft.startsWith('Keep this override 62%.')) throw new Error(`English ${source} override must be preserved`)
+  assertChainInstruction(englishDraft, 'en')
+  store.delete(PROMPT_KEY)
+}
+language = 'zh'
+
+// Existing protocol text, including a different UI language, is not appended
+// again when someone saves or configures a previously generated request.
+const englishChainPrompt = translations.get('session-handoff:en').handoffChainPrompt
+for (const source of ['custom', 'config']) {
+  const existingPrompt = `Preserve my instructions.\n\n${englishChainPrompt}`
+  if (source === 'custom') store.set(PROMPT_KEY, existingPrompt)
+  stateQueue.push(true, false, '')
+  let existingDraft
+  const existingExpanded = render({
+    useProjection: () => ({ ...view, handoffPrompt: source === 'config' ? existingPrompt : '' }),
+    inputActions: { setDraft: (value) => { existingDraft = value }, submit() {} },
+  })
+  findPrimary(existingExpanded).props.onClick()
+  if (existingDraft !== existingPrompt) throw new Error(`sending ${source} must not duplicate an existing chain instruction across UI languages`)
+  assertChainInstruction(existingDraft, 'en')
+  store.delete(PROMPT_KEY)
 }
 
 // Auto-open re-reads the optional Client service for bounded retries. This

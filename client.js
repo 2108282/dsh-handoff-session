@@ -33,6 +33,11 @@ window.__ModuleLoader__.load({
 
     const PROJECTION_KEY = 'sessionHandoffPressure'
 
+    const HANDOFF_CHAIN_PROMPT = {
+      zh: 'session_handoff 会自动建立或沿用交接链，无需为此传入 multiSessionTask。请在 nextPrompt 中要求新会话先读本轮交接文档，缺细节时再通过链索引按 Session 关系按需检索历史。',
+      en: 'session_handoff automatically starts or continues the handoff chain without requiring multiSessionTask. In nextPrompt, direct the fresh session to read this handoff document first and consult the chain index by Session relationship only for missing details.',
+    }
+
     const DICT = {
       zh: {
         title: '会话交接',
@@ -91,11 +96,12 @@ window.__ModuleLoader__.load({
         aria: '会话交接状态',
         note: '点击后会发送一条交接指令；模型会先判断当前是否处于可安全停下的检查点。',
         unavailable: '当前会话不可输入，无法发起交接。',
-        handoffPrompt: '当前会话压力等级：{level}（上下文 {pct}，{turn} 轮，{step} 步）。请现在执行会话交接：先判断当前是否处于可安全停下的检查点；如果是，就写一份完整交接文档并调用 session_handoff 开启新会话；如果不是，请说明还差哪一步，完成后再交接。',
+        handoffPrompt: `当前会话压力等级：{level}（上下文 {pct}，{turn} 轮，{step} 步）。请现在执行会话交接：先确认当前是安全检查点，没有半完成的文件修改或仍在运行的长命令，验证结果已知且下一步明确；如果不是，请说明还差哪一步，完成后再交接。如果是，完整记录交接原因 reason、目标 goal、当前状态 summary、已完成 completed、剩余步骤 remaining、约束与决策 decisions、关键文件及用途 files、验证结果 verification，以及无需旧会话上下文也能执行的 nextPrompt，再调用 session_handoff 开启新会话。\n\n${HANDOFF_CHAIN_PROMPT.zh}`,
+        handoffChainPrompt: HANDOFF_CHAIN_PROMPT.zh,
         promptTitle: '交接提示词',
         promptEdit: '编辑',
         promptCollapse: '收起',
-        promptHint: '可用占位符：{level} 当前等级、{pct} 上下文占比、{turn} 轮数、{step} 步数。留空则用默认文案。',
+        promptHint: '可用占位符：{level} 当前等级、{pct} 上下文占比、{turn} 轮数、{step} 步数。留空则用默认文案。发送时按需补充交接链说明，保存内容不变。',
         promptSourceDefault: '当前使用内置默认文案，点「编辑」可以改。',
         promptSourceCustom: '当前使用你自定义的文案（只保存在这台设备）。',
         promptSourceConfig: '当前使用插件配置里的文案，点「编辑」可在这台设备上覆盖。',
@@ -159,11 +165,12 @@ window.__ModuleLoader__.load({
         aria: 'Session handoff status',
         note: 'Clicking sends a handoff request. The model first checks whether this is a safe checkpoint.',
         unavailable: 'This session cannot accept input right now.',
-        handoffPrompt: 'Current session pressure: {level} (context {pct}, {turn} turns, {step} steps). Please perform the session handoff now: first decide whether this is a safe checkpoint. If it is, write a complete handoff and call session_handoff to open a fresh session. If not, state exactly what remains, finish it, then hand off.',
+        handoffPrompt: `Current session pressure: {level} (context {pct}, {turn} turns, {step} steps). Please perform the session handoff now: first confirm this is a safe checkpoint with no half-applied file edits or long commands still running, known verification results, and a clear next step. If not, state exactly what remains, finish it, then hand off. If it is, fully record reason, goal, summary (current state), completed work, remaining steps, decisions and constraints, files and their purpose, verification results, and a self-contained nextPrompt, then call session_handoff to open a fresh session.\n\n${HANDOFF_CHAIN_PROMPT.en}`,
+        handoffChainPrompt: HANDOFF_CHAIN_PROMPT.en,
         promptTitle: 'Handoff instruction',
         promptEdit: 'Edit',
         promptCollapse: 'Close',
-        promptHint: 'Placeholders: {level}, {pct}, {turn}, {step}. Leave it empty to use the built-in wording.',
+        promptHint: 'Placeholders: {level}, {pct}, {turn}, {step}. Leave it empty to use the built-in wording. Chain guidance is added when sending if needed; saved text stays unchanged.',
         promptSourceDefault: 'Using the built-in wording. Edit it to make the request your own.',
         promptSourceCustom: 'Using your custom wording (saved on this device only).',
         promptSourceConfig: 'Using the wording from the plugin config. Edit it to override on this device.',
@@ -586,6 +593,14 @@ window.__ModuleLoader__.load({
           .replaceAll('{turn}', String(turn))
           .replaceAll('{step}', String(step))
           .replaceAll('{level}', levelLabel(t, level))
+        // Custom and Host-configured wording can predate automatic chains. Add
+        // the protocol at send time only, leaving those preferences untouched.
+        // The built-in wording already includes it; recognise either language
+        // as well when a saved prompt is reused after changing the UI language.
+        const chainPrompt = t('handoffChainPrompt')
+        if (![chainPrompt, ...Object.values(HANDOFF_CHAIN_PROMPT)].some((text) => prompt.includes(text))) {
+          prompt += `\n\n${chainPrompt}`
+        }
         const chosen = presets.find((row) => row.id === preset)
         if (chosen !== undefined && chosen.broken !== true) {
           prompt += `\n\n${t('modePrompt').replace('{name}', chosen.name ?? chosen.id).replaceAll('{id}', chosen.id)}`
