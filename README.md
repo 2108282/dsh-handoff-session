@@ -14,6 +14,12 @@ DeepSeek Harness 的 Host + Client 插件：在长会话开始“降智”前，
 
 新会话不会看到旧对话，所以工具参数里的 `summary` 和 `nextPrompt` 必须是自包含的。
 
+## 0.9.9 更新
+
+- 投影注册改为 `await sessionProjections.register(...)`，保留返回的 handle；交接快照与动态压力上下文通过 `handle.stateOf(session)` 读取，不再调用已弃用的注册表按 key 读取接口。
+- `sessionProjections` 成为硬依赖，注册就绪后才开放工具与提示词；注册失败会阻止激活，注册生命周期由 Cordis 随插件卸载释放。
+- DSH 兼容声明更新为 `>=0.3.0-alpha.1 <0.4.0-0`。DSH 的兼容检查包含预发布版，接受此范围内 `0.3.x` 的 alpha、beta、rc 与正式版，排除 `0.4.0` 的所有预发布版及更高版本。当前实际验证版本为 `0.3.0-alpha.1`。
+
 ## 0.9.8 更新
 
 - 默认 `subagents: interrupt` 使用持久化的准备状态和原生整树停止屏障；确认旧树停止后才做最终快照、创建或续接新会话。`keep` / `off` 旧模式会明确拒绝交接，要求改为 `interrupt`，不会静默覆盖配置。
@@ -125,7 +131,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 - 官方目录 PR：**#11897 已于 2026-11-04 00:56（+08:00）合并**，条目 `data/plugins/BlueOcean3214__dsh-handoff-session.yml` 已进 `awesome-dsh-plugin`；官方「发现」页与 `dsh-market` 面板（`https://awesome-dsh-plugin.com/plugins.json`）都能搜到，详情页 `https://awesome-dsh-plugin.com/p/BlueOcean3214/dsh-handoff-session/`。后续改标题/分类直接给该 YAML 提小 PR 即可，不用重发 npm。
 - `screenshots.json`（可选）：仓库根放 1–8 张截图能让详情页更好看，需要真实界面截图后再加。
-- `engines.dsh`：0.9.1–0.9.7 使用 `>=0.2.0-rc.2 <0.3.0-0`，历史桌面验证版本为 `0.2.1-rc.3`。0.9.8 提高到 `>=0.2.3-alpha.3 <0.3.0-0`，要求原生整树停止与执行准入接口；`engines.node` 仍为 `>=20`。DSH 0.3/1.0 会被安装前拦下。
+- `engines.dsh`：0.9.1–0.9.7 使用 `>=0.2.0-rc.2 <0.3.0-0`，历史桌面验证版本为 `0.2.1-rc.3`。0.9.8 提高到 `>=0.2.3-alpha.3 <0.3.0-0`，要求原生整树停止与执行准入接口。0.9.9 使用 `>=0.3.0-alpha.1 <0.4.0-0`，迁移到等待注册完成后的投影 handle；`engines.node` 仍为 `>=20`。市场索引保留已发布的 npm 版本，待新版本实际发布后再更新。
 - 交接时新会话的 preset：取 `agentPreset` 参数，没给就沿用旧会话的 preset。若该 preset 在当前 profile 已不存在（升级 DSH 或改过预设名），会**自动去掉 preset 重试一次**，用 profile 默认预设开新会话，并在返回消息里写明；这正是 0.9.0 及更早版本「交接失败、开不了新会话」的主因。
 
 > 发布细节：`npm publish` 首次上传返回 `202` + “being processed”，registry 里先出现一个 `0.0.0-stage` 占位版本，这次约 1 分钟后 `dist-tags.latest` 才变成 `0.6.1`——这是 npm 的暂存机制，不是失败。账号开了 2FA 时用带 bypass-2FA 的 granular token 发布。从 0.9.0 那次起，用户要求把这颗 token 常驻在 `C:\Users\Santuo\.npmrc`（`//registry.npmjs.org/:_authToken=npm_…`），所以以后发版直接 `npm publish` 即可；注意旧 token 会静默变成 `401 Unauthorized`（响应体为空），先 `npm whoami` 确认再发。
@@ -231,9 +237,9 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 ## 兼容性
 
-- 0.9.8 的 `package.json` 声明 `engines.dsh: ">=0.2.3-alpha.3 <0.3.0-0"`、`engines.node: ">=20"`；最低版本对应已核对的原生整树停止与执行准入接口。早期 DSH 桌面版 `0.2.1-rc.3` 的验证仅是历史记录，不满足 0.9.8 的最低版本要求。DSH 1.0 或 0.3 起属于未验证区间，市场安装时会被 `engines.dsh` 拦下。
-- 插件激活只硬依赖 `tools` 与 `systemPrompt` 两个服务；其余服务（`sessionProjections` / `sessionController` / `sessionQuery` / `sessionPersistence` / `subagents` / `workspaceRegistry` / `agentPresets`）都是可选解析（`ctx.get()` 优先，取不到再回落到同名属性）。
-- 可选服务缺失时的降级行为：没有 `sessionProjections` → 压力投影不注册，面板与 `<session-pressure>` 保持空，Host 日志有一条 warning，不影响其它插件；没有 `sessionQuery` / `sessionPersistence` → 复用判定退到 `resolveAgent()`，再不行按“耐久性未验证”允许复用；没有 `agentPresets` → 面板隐藏“下个会话模式”，交接仍可用。
+- 0.9.9 的 `package.json` 声明 `engines.dsh: ">=0.3.0-alpha.1 <0.4.0-0"`、`engines.node: ">=20"`。DSH 兼容检查启用 `includePrerelease`，接受此范围内的 alpha、beta、rc 与正式版；`0.4.0-alpha`、`0.4.0-rc` 和 `0.4.0` 均被排除。未来 `0.3.x` 版本在声明范围内，不等于已逐版实测。
+- 插件激活硬依赖 `tools`、`systemPrompt` 与 `sessionProjections`；投影注册完成后才安装读取方，注册归插件 fiber 所有。其余服务（`sessionController` / `sessionQuery` / `sessionPersistence` / `subagents` / `workspaceRegistry` / `agentPresets`）仍为可选解析（`ctx.get()` 优先，取不到再回落到同名属性）。
+- 缺少 `sessionProjections` 时由 Cordis 等待依赖，注册失败则停止激活；没有 `sessionQuery` / `sessionPersistence` → 复用判定退到 `resolveAgent()`，再不行按“耐久性未验证”允许复用；没有 `agentPresets` → 面板隐藏“下个会话模式”，交接仍可用。
 - 0.9.8 安全交接要求原生 `subagents.drainDescendants` 停止屏障可用；服务或接口缺失时明确拒绝交接，不能降级为只发打断请求。没有 `sessionController`（`create` / `prompt`）同样无法开新会话，工具会直接报错并说明版本支持限制。
 - Client 半只硬依赖 `slots`；`conversation.composer.dock` 槽不存在时状态栏不显示，Host 侧交接仍然可用。
 - 报兼容问题时请附上 DSH 版本（桌面版看 `关于`，或读 `%USERPROFILE%\.dsh\dsh-runtimes\dsh-primary-runtime\runtime.json` 里的 `desktopVersion`）和插件版本。
@@ -253,7 +259,9 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 - 真实 GUI 已确认自动跳转有效：交接后界面自动切到新会话，无需手动点“打开新会话”。选中“创造模式”后交接文档头部记 `Agent 预设: cordis`，新会话的工具集里也确实带 `cordis_inspect_*`（Agent Teams 同样可用），说明下拉选择按 `提示词 → agentPreset → 创建请求` 全链路生效。
 - 子智能体交接（0.8.0）在真实 GUI 里跑过一遍：旧会话派出 `quick`（已完成）与 `slow`（`Start-Sleep -Seconds 600`）两个子智能体后立即交接；交接文档出现 `## 子智能体 (2/2)`，`slow` 状态为“交接时仍在运行，已请求打断”；续接提示里出现 `## 子智能体接手` 与 `slow` 的自包含接手提示（原任务、已有进度、最后工具）。此时 `slow` 的后台作业在交接瞬间被 `kill`（会话日志 `status: killed`，`turn/end: aborted`），600 秒后也没有写出 `slow-done.txt`，进程表无残留。
 
-0.9.8 的自动化回归入口为 `node selftest.mjs`、`node client-selftest.mjs` 和新增的 `node admission-selftest.mjs`。准入自测检查旧 parent 的执行边界、迟到消息归档及停止屏障；这些自测不能替代原生整树停止的真实会话验证。
+0.9.9 的自动化回归入口为 `node selftest.mjs`、`node client-selftest.mjs`、`node admission-selftest.mjs` 和 `node continuity-selftest.mjs`。Host 自测覆盖异步投影就绪与注册失败；准入自测检查旧 parent 的执行边界、迟到消息归档及停止屏障；这些自测不能替代原生整树停止的真实会话验证。
+
+另提供 `node runtime-selftest.mjs`：设置 `DSH_INSTALL_DIR` 为待测 DSH 安装目录后，使用该安装的真实 Cordis、State Map、投影服务与版本兼容检查器，在隔离 Context 中检查事件回放、压力上下文、交接完成标记、卸载/重载和 17 个版本边界。已在 `0.3.0-alpha.1` 通过；不读取或修改用户 profile，不创建真实会话或发送模型请求。
 
 > 工具列表是按回合生成的：安装/启用插件后，当前这一回合不会立刻多出 `session_handoff`，下一回合（或新会话）才会出现。这是正常现象。
 

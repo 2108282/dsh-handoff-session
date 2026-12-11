@@ -126,13 +126,15 @@ const ctx = {
   },
   logger: { warn() {} },
   sessionProjections: {
-    register(definition) {
+    async register(definition) {
       projection = definition
-      return () => {}
-    },
-    stateOf(_session, key) {
-      assert.equal(key, 'sessionHandoffPressure')
-      return state
+      return {
+        stateOf(subject) {
+          assert.ok(subject?.id, 'read the retained projection handle with its Session')
+          return state
+        },
+        async dispose() {},
+      }
     },
   },
   systemPrompt: {
@@ -233,7 +235,7 @@ const ctx = {
 }
 
 let configuredTurnsSoft = 20
-apply(ctx, { turnsSoft: { get: () => configuredTurnsSoft } })
+await apply(ctx, { turnsSoft: { get: () => configuredTurnsSoft } })
 assert.ok(projection, 'projection registered')
 assert.ok(tool, 'tool registered')
 assert.ok(policySection, 'policy section registered')
@@ -754,13 +756,14 @@ assert.match(await readFile(finalSnapshot.handoffPath, 'utf8'), /Final parser wo
 assert.doesNotMatch(promptedRequest.content[0].text, /Refactor the parser module/, 'a child completing at the barrier must not be re-dispatched')
 drainAction = undefined
 
-// Compatibility: a DSH build that exposes only the hard requirements (tools +
-// systemPrompt) must still activate. Missing optional services produce warnings,
+// Compatibility: a DSH build that exposes only the hard requirements (tools,
+// systemPrompt and sessionProjections) must still activate. Missing optional services produce warnings,
 // and the tool fails with a clear message instead of crashing the Host.
 {
   let compatTool
   const warnings = []
   const bare = {
+    sessionProjections: ctx.sessionProjections,
     effect(setup) {
       const disposer = setup()
       cleanup.push(disposer)
@@ -787,9 +790,9 @@ drainAction = undefined
       },
     },
   }
-  apply(bare, {})
+  await apply(bare, {})
   assert.equal(typeof compatTool?.execute, 'function')
-  assert.ok(warnings.some((line) => /sessionProjections/.test(line)), `expected a projection warning, got ${JSON.stringify(warnings)}`)
+  assert.ok(warnings.some((line) => /guard/.test(line)), `expected a guard warning, got ${JSON.stringify(warnings)}`)
   await assert.rejects(
     () => compatTool.execute(
       { summary: 'bare host', nextPrompt: 'bare host' },
@@ -797,6 +800,42 @@ drainAction = undefined
     ),
     /sessionController/,
   )
+}
+
+// A native Promise registration must settle before tools or prompt consumers
+// are exposed. The registry intentionally has no deprecated keyed stateOf API.
+{
+  let resolveRegistration
+  const ready = new Promise(resolve => { resolveRegistration = resolve })
+  let consumers = 0
+  const delayed = {
+    ...ctx,
+    sessionProjections: { register: () => ready },
+    effect(setup) { return setup() },
+    systemPrompt: {
+      section() { consumers++; return () => {} },
+      context() { consumers++; return () => {} },
+    },
+    tools: {
+      guard() { consumers++; return () => {} },
+      register() { consumers++; return () => {} },
+    },
+    get(name) {
+      if (name === 'agentPresets') return { remoteExportList: async () => ({ presets: [{ id: 'standard' }] }) }
+      return undefined
+    },
+  }
+  const activation = apply(delayed, {})
+  await Promise.resolve()
+  assert.equal(consumers, 0, 'consumers must wait for projection readiness')
+  resolveRegistration({ stateOf: () => state, async dispose() {} })
+  await activation
+  assert.ok(consumers > 0)
+
+  consumers = 0
+  const failure = new Error('projection registration failed')
+  await assert.rejects(apply({ ...delayed, sessionProjections: { register: async () => { throw failure } } }, {}), error => error === failure)
+  assert.equal(consumers, 0, 'registration rejection must propagate before consumers are installed')
 }
 
 for (const dispose of cleanup.reverse()) dispose?.()

@@ -854,9 +854,9 @@ ${nextPrompt}`
 /**
  * Resolve a Host service that this plugin can live without.
  *
- * Only `tools` and `systemPrompt` are hard requirements. Everything else is
- * looked up here so that a DSH build which renames, moves, or drops a service
- * degrades to a warning instead of failing plugin activation.
+ * `tools`, `systemPrompt` and `sessionProjections` are hard requirements.
+ * Other services are looked up here so that a DSH build which renames, moves,
+ * or drops an optional service degrades to a warning instead of failing activation.
  */
 function serviceOf(ctx, name) {
   if (ctx === undefined || ctx === null) return undefined
@@ -988,7 +988,7 @@ async function probeHandoffTarget(ctx, sessionId) {
 }
 
 /** Register the tool. */
-function createTool(ctx, config, completed, inFlight, admission) {
+function createTool(ctx, config, completed, inFlight, admission, pressureHandle) {
   return {
     name: TOOL_NAME,
     isConcurrencySafe: () => false,
@@ -1125,7 +1125,7 @@ function createTool(ctx, config, completed, inFlight, admission) {
       const cwd = session.header.cwd ?? process.cwd()
       const directory = isAbsolute(config.handoffDir) ? config.handoffDir : join(cwd, config.handoffDir)
       const operation = withContinuityLock(directory, async () => {
-        try { return await performHandoff({ ctx, config, session, agent, args, exec, admission }) }
+        try { return await performHandoff({ ctx, config, session, agent, args, exec, admission, pressureHandle }) }
         finally { admission.finish(agent) }
       })
       inFlight.set(session.id, operation)
@@ -1142,24 +1142,11 @@ function createTool(ctx, config, completed, inFlight, admission) {
 
 /** Perform the handoff: document, fresh Session, continuation prompt. */
 async function performHandoff(options) {
-  const { ctx, config, session, agent, args, exec, admission } = options
+  const { ctx, config, session, agent, args, exec, admission, pressureHandle } = options
   const cwd = session.header.cwd ?? process.cwd()
   const labels = LABELS[config.language] ?? LABELS.zh
   const now = new Date()
-  const state = (typeof serviceOf(ctx, 'sessionProjections')?.stateOf === 'function'
-    ? serviceOf(ctx, 'sessionProjections').stateOf(session, PROJECTION_KEY)
-    : undefined) ?? {
-    turn: 0,
-    step: 0,
-    contextWindow: 0,
-    lastInputTokens: 0,
-    totalTokens: 0,
-    inputTokens: 0,
-    cacheReadTokens: 0,
-    handoffPending: [],
-    handoffSucceeded: false,
-    newSessionId: null,
-  }
+  const state = pressureHandle.stateOf(session)
 
   const summary = String(args?.summary ?? '').trim()
   const nextPrompt = String(args?.nextPrompt ?? '').trim()
@@ -1500,12 +1487,7 @@ async function listAgentPresets(ctx) {
 
 /** Register the pressure projection. */
 function registerProjection(ctx, getConfig, getPresets) {
-  const projections = serviceOf(ctx, 'sessionProjections')
-  if (projections === undefined || typeof projections.register !== 'function') {
-    ctx.logger?.warn?.('session-handoff: this DSH build exposes no sessionProjections service; pressure metrics and the panel status stay empty until it returns')
-    return undefined
-  }
-  return projections.register({
+  return ctx.sessionProjections.register({
     key: PROJECTION_KEY,
     stateVersion: 3,
     stateSchema: { parse: (value) => value },
@@ -1631,20 +1613,24 @@ function registerProjection(ctx, getConfig, getPresets) {
   })
 }
 
-// Only core services are hard requirements. Subagents, sessionController,
+// Core services and the pressure projection are hard requirements. Subagents, sessionController,
 // sessionQuery, sessionPersistence, workspaceRegistry and agentPresets are
 // resolved through serviceOf(), so a DSH build that renames, moves, or drops
 // one of them degrades to a warning instead of blocking activation.
-export const inject = ['tools', 'systemPrompt']
+export const inject = ['tools', 'systemPrompt', 'sessionProjections']
 
 /** Activate the bundle. */
-export function apply(ctx, rawConfig) {
+export async function apply(ctx, rawConfig) {
   const getConfig = () => normalizeConfig(rawConfig)
   const config = getConfig()
   const completed = new Map()
   const inFlight = new Map()
   const admission = createAdmission(getConfig, name => serviceOf(ctx, name), ctx.logger)
   let presets = []
+
+  // Await readiness before exposing any consumer. Cordis owns this registration
+  // on the plugin fiber and releases it on unload, including failed activation.
+  const pressureHandle = await registerProjection(ctx, getConfig, () => presets)
 
   ctx.effect(() => {
     let stopped = false
@@ -1677,7 +1663,6 @@ export function apply(ctx, rawConfig) {
       }
     }
 
-    install('the pressure projection', () => registerProjection(ctx, getConfig, () => presets))
     let preStepInstalled = false
     let guardInstalled = false
     install('the handoff execution gate', () => {
@@ -1706,11 +1691,9 @@ export function apply(ctx, rawConfig) {
       text: (context) => {
         const agent = context?.agent ?? context?.scope
         if (agent?.session === undefined) return ''
-        const projections = serviceOf(ctx, 'sessionProjections')
-        if (typeof projections?.stateOf !== 'function') return ''
         let state
         try {
-          state = projections.stateOf(agent.session, PROJECTION_KEY)
+          state = pressureHandle.stateOf(agent.session)
         } catch {
           return ''
         }
@@ -1719,7 +1702,7 @@ export function apply(ctx, rawConfig) {
         return pressureText(state, assess(state, currentConfig), currentConfig)
       },
     }))
-    install('the session_handoff tool', () => ctx.tools.register(createTool(ctx, config, completed, inFlight, admission)))
+    install('the session_handoff tool', () => ctx.tools.register(createTool(ctx, config, completed, inFlight, admission, pressureHandle)))
     return () => {
       stopped = true
       admission.setReady(false)
