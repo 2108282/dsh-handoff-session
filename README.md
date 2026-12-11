@@ -19,6 +19,7 @@ DeepSeek Harness 的 Host + Client 插件：在长会话开始“降智”前，
 - 投影注册改为 `await sessionProjections.register(...)`，保留返回的 handle；交接快照与动态压力上下文通过 `handle.stateOf(session)` 读取，不再调用已弃用的注册表按 key 读取接口。
 - `sessionProjections` 成为硬依赖，注册就绪后才开放工具与提示词；注册失败会阻止激活，注册生命周期由 Cordis 随插件卸载释放。
 - DSH 兼容声明更新为 `>=0.3.0-alpha.1 <0.4.0-0`。DSH 的兼容检查包含预发布版，接受此范围内 `0.3.x` 的 alpha、beta、rc 与正式版，排除 `0.4.0` 的所有预发布版及更高版本。当前实际验证版本为 `0.3.0-alpha.1`。
+- GitHub Release：`v0.9.9`，发布源代码与本文件中的版本说明；本次不发布 npm 包，npm 和自托管插件索引继续保持已发布的 `0.9.3`。
 
 ## 0.9.8 更新
 
