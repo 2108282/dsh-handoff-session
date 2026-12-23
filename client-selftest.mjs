@@ -275,8 +275,8 @@ for (const locale of ['zh', 'en']) {
     if (!dictionary.handoffPrompt.includes(field)) throw new Error(`${locale} built-in prompt missing ${field}`)
   }
   const chainRequirements = locale === 'zh'
-    ? ['自动建立或沿用交接链', '无需为此传入 multiSessionTask', '先读本轮交接文档', '按 Session 关系按需检索历史']
-    : ['automatically starts or continues the handoff chain', 'without requiring multiSessionTask', 'read this handoff document first', 'by Session relationship only for missing details']
+    ? ['自动建立或沿用交接链', '无需为此传入 multiSessionTask', '先读本轮交接文档，再读索引，各一次', '按 Session 关系按需检索历史']
+    : ['automatically starts or continues the handoff chain', 'without requiring multiSessionTask', 'read this handoff document first, then the index, once each', 'by Session relationship only for missing details']
   if (chainRequirements.some((text) => !dictionary.handoffChainPrompt.includes(text))) {
     throw new Error(`${locale} chain instruction must explain automatic chains and document-first history retrieval`)
   }
@@ -335,6 +335,15 @@ if (typeof configDraft !== 'string' || !configDraft.startsWith('CFG 62% / 21')) 
 }
 assertChainInstruction(configDraft, 'zh')
 if (configuredView.handoffPrompt !== 'CFG {pct} / {turn}' || store.has(PROMPT_KEY)) throw new Error('sending must not change Host wording or create a local override')
+
+const oldInstructions = '交接。session_handoff 会自动建立或沿用交接链，无需为此传入 multiSessionTask。请在 nextPrompt 中要求新会话先读本轮交接文档，缺细节时再通过链索引按 Session 关系按需检索历史。'
+stateQueue.push(true, false, '')
+const oldExpanded = render({
+  useProjection: () => ({ ...view, handoffPrompt: oldInstructions }),
+  inputActions: { setDraft: (value) => { configDraft = value }, submit() {} },
+})
+findPrimary(oldExpanded).props.onClick()
+if (configDraft !== oldInstructions) throw new Error('do not duplicate or rewrite a saved older chain instruction')
 
 // The send-time fallback also follows the selected language for overrides.
 language = 'en'

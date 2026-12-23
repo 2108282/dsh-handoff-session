@@ -34,8 +34,8 @@ window.__ModuleLoader__.load({
     const PROJECTION_KEY = 'sessionHandoffPressure'
 
     const HANDOFF_CHAIN_PROMPT = {
-      zh: 'session_handoff 会自动建立或沿用交接链，无需为此传入 multiSessionTask。请在 nextPrompt 中要求新会话先读本轮交接文档，缺细节时再通过链索引按 Session 关系按需检索历史。',
-      en: 'session_handoff automatically starts or continues the handoff chain without requiring multiSessionTask. In nextPrompt, direct the fresh session to read this handoff document first and consult the chain index by Session relationship only for missing details.',
+      zh: 'session_handoff 会自动建立或沿用交接链，无需为此传入 multiSessionTask。插件已提示新会话先读本轮交接文档，再读索引，各一次，缺细节时按 Session 关系按需检索历史；nextPrompt 不必重复阅读要求。',
+      en: 'session_handoff automatically starts or continues the handoff chain without requiring multiSessionTask. The tool says to read this handoff document first, then the index, once each, and search by Session relationship only for missing details. Do not repeat this in nextPrompt.',
     }
 
     const DICT = {
@@ -598,7 +598,9 @@ window.__ModuleLoader__.load({
         // The built-in wording already includes it; recognise either language
         // as well when a saved prompt is reused after changing the UI language.
         const chainPrompt = t('handoffChainPrompt')
-        if (![chainPrompt, ...Object.values(HANDOFF_CHAIN_PROMPT)].some((text) => prompt.includes(text))) {
+        // The first sentence is also present in saved pre-volume instructions.
+        const existingChain = Object.values(HANDOFF_CHAIN_PROMPT).some(text => prompt.includes(text.split(/[。.]/u, 1)[0]))
+        if (!existingChain && !prompt.includes(chainPrompt)) {
           prompt += `\n\n${chainPrompt}`
         }
         const chosen = presets.find((row) => row.id === preset)

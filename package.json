@@ -1,6 +1,6 @@
 {
   "name": "dsh-handoff-session",
-  "version": "0.9.11",
+  "version": "0.9.12",
   "description": "Pressure-aware session handoff for DeepSeek Harness: confirms the old subagent tree is stopped, writes a final handoff snapshot, and continues in a fresh session in the same workspace. Durable admission blocks late child messages from restarting old work and archives them by native message id. The panel provides editable handoff instructions and a color-coded pressure indicator.",
   "type": "module",
   "license": "MIT",

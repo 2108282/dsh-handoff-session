@@ -49,6 +49,20 @@ try {
   assert.equal(existingChainHandoff(resumed, 'B').newSessionId, 'C')
   assert.equal(resumed.chain.hops.length, 2)
 
+  // Upgrade an existing indexed chain using only its current-state heading.
+  const indexedDir = await fixture()
+  const indexed = await resolveChain(indexedDir, 'old')
+  const indexedDoc = join(indexed.chainDirectory, '0001-handoff.md')
+  await append(indexed, 'old', 'new', indexedDoc)
+  const originalDoc = '# Session Handoff\r\n\r\n## Current state\r\n\r\nShipped v1\r\nwith tests.\r\n\r\n## Remaining\r\nNot a summary.\r\n'
+  await writeFile(indexedDoc, originalDoc)
+  const upgraded = await resolveChain(indexedDir, 'new')
+  assert.equal(upgraded.chain.hops[0].summary, 'Shipped v1 with tests.')
+  await saveContinuity(upgraded)
+  assert.equal(await readFile(indexedDoc, 'utf8'), originalDoc)
+  assert.match(await readFile(upgraded.indexPath, 'utf8'), /Shipped v1 with tests\./)
+  assert.doesNotMatch(await readFile(upgraded.indexPath, 'utf8'), /Not a summary/)
+
   // A -> B was ordinary; handing B over now automatically recovers both files.
   const backfillDir = await fixture()
   const old = await legacy(backfillDir, 'A', 'B')
@@ -70,6 +84,7 @@ try {
   assert.deepEqual(deep.chain.hops.map(hop => hop.sourceSessionId), ['A', 'B'])
   assert.equal(deep.chain.hops[0].transcriptPath, null)
   assert.equal(deep.chain.hops[0].handoffPath, oldest.path)
+  assert.deepEqual(deep.chain.hops.map(hop => hop.summary), ['Legacy work', '旧任务'])
 
   // An old completed outgoing call is imported for reuse, not duplicated.
   const retryDir = await fixture()
@@ -178,12 +193,14 @@ try {
   await writeFile(pendingDoc, '# 会话交接文档\n')
   await reserveContinuityHop(pending, {
     sequence: 1, parentHop: null, sourceSessionId: 'A',
-    handoffPath: pendingDoc, transcriptPath: null, createdAt: new Date().toISOString(),
+    handoffPath: pendingDoc, transcriptPath: 'a.md', transcriptPaths: ['a.md', 'a-002.md'],
+    summary: 'Resume after interruption', createdAt: new Date().toISOString(),
   })
   await assert.rejects(() => resolveChain(pendingDir, 'A'), /refusing to create a duplicate/)
   await writeFile(pendingDoc, '# 会话交接文档\n\n- 新会话: `B`\n')
   const restored = await resolveChain(pendingDir, 'A')
   assert.equal(restored.recovered, true)
+  assert.match(await readFile(restored.indexPath, 'utf8'), /Resume after interruption.*共 2 卷/)
   assert.equal(existingChainHandoff(restored, 'A').newSessionId, 'B')
   assert.equal((await resolveChain(pendingDir, 'B')).chain.id, pending.chain.id)
 

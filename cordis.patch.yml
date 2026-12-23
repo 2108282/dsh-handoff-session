@@ -27,7 +27,7 @@
         autoOpenNewSession: true
         # Also export a searchable transcript sidecar next to the handoff doc.
         transcript: true
-        # Hard cap on the transcript size; the middle is elided when exceeded.
+        # Character budget per volume; excess text continues in -002.md, -003.md, ...
         transcriptMaxChars: 120000
         # Include model reasoning blocks (usually noisy; default off).
         transcriptReasoning: false

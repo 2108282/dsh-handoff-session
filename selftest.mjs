@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, Config } from './index.js'
@@ -452,8 +452,11 @@ assert.equal(createdRequest.agentPreset, 'desktop')
 assert.equal(promptedRequest.sessionId, 'new-session-1')
 assert.equal(promptedRequest.mode, 'queue')
 assert.ok(promptedRequest.requestId)
-assert.match(promptedRequest.content[0].text, /请先阅读交接文档/)
-assert.match(promptedRequest.content[0].text, /完整转录/)
+assert.match(promptedRequest.content[0].text, /先读本轮交接文档，再读任务链索引，各一次/)
+assert.match(promptedRequest.content[0].text, /未变的内容不重复读.*缺具体细节.*grep.*不整份加载转录/)
+for (const text of [result.handoffPath, result.continuity.indexPath, 'Host half is implemented;', 'Install the bundle, then start']) {
+  assert.equal(promptedRequest.content[0].text.split(text).length, 2, `one occurrence: ${text}`)
+}
 assert.match(promptedRequest.content[0].text, /Install the bundle/)
 
 const markdown = await readFile(result.handoffPath, 'utf8')
@@ -661,9 +664,14 @@ assert.match(chainIndex, /跨阶段升级任务/)
 assert.match(chainIndex, /0001-handoff/)
 assert.match(chainIndex, /0001-transcript/)
 assert.match(chainIndex, /0002-handoff/)
-assert.ok(promptedRequest.content[0].text.includes(firstChainHop.transcriptPath))
-assert.match(promptedRequest.content[0].text, /上一轮交接文档/)
-assert.match(promptedRequest.content[0].text, /上一轮转录/)
+assert.match(chainIndex, /工作摘要/)
+assert.match(chainIndex, /0001 \| Phase one is complete\./)
+assert.match(chainIndex, /0002 \| Phase two is in progress\./)
+const secondDocument = await readFile(secondChainHop.handoffPath, 'utf8')
+for (const path of [firstChainHop.handoffPath, firstChainHop.transcriptPath]) {
+  assert.ok(chainIndex.includes(path) && secondDocument.includes(path), 'earlier files remain reachable')
+  assert.ok(!promptedRequest.content[0].text.includes(path), 'avoid repeating prior file paths in the prompt')
+}
 assert.equal(promptedRequest.content[0].text.includes('@['), false)
 const repeatedChainHop = await tool.execute(
   { summary: 'retry', nextPrompt: 'retry' },
@@ -686,11 +694,13 @@ const migratedCall = await tool.execute(
 )
 assert.equal(createdCount, beforeLegacyCreate + 1)
 assert.equal(migratedCall.continuity.sequence, 2)
-assert.ok(promptedRequest.content[0].text.includes(legacyPath))
+assert.ok((await readFile(migratedCall.continuity.indexPath, 'utf8')).includes(legacyPath))
+assert.ok((await readFile(migratedCall.handoffPath, 'utf8')).includes(legacyPath))
 assert.equal(await readFile(legacyPath, 'utf8'), legacyBody)
 const migratedManifestPath = join(legacyDirectory, 'chains', migratedCall.continuity.id, 'chain.json')
 const migratedManifest = JSON.parse(await readFile(migratedManifestPath, 'utf8'))
 assert.deepEqual(migratedManifest.hops.map(hop => hop.sourceSessionId), ['legacy-A', 'legacy-B'])
+assert.equal(migratedManifest.hops[0].summary, '旧阶段')
 
 // Numbered files retained by a migration are never overwritten by a new hop.
 const collisionPath = join(legacyDirectory, 'chains', migratedCall.continuity.id, '0003-handoff.md')
@@ -872,6 +882,95 @@ const finalSnapshot = await tool.execute({ summary: 'Final progress.', nextPromp
 assert.match(await readFile(finalSnapshot.handoffPath, 'utf8'), /Final parser work finished during drain/)
 assert.doesNotMatch(promptedRequest.content[0].text, /Refactor the parser module/, 'a child completing at the barrier must not be re-dispatched')
 drainAction = undefined
+
+// A tiny per-volume budget exercises normal messages and oversized single
+// events. Reassemble without separators: even the middle and emoji must survive.
+{
+  const makeTool = async config => {
+    let isolated
+    await apply({ ...ctx, tools: { ...ctx.tools, register(value) { isolated = value; return () => {} } } }, config)
+    return isolated
+  }
+  const handoff = await makeTool({ language: 'en', transcriptMaxChars: 10000 })
+  const payloads = [
+    '  ' + '甲'.repeat(9988) + '🧭' + 'u'.repeat(24000) + ' user-end  ',
+    'reply:' + 'b'.repeat(46000) + 'middle-evidence' + 'c'.repeat(30000),
+    JSON.stringify({ long: 'x'.repeat(41000) + '```end' }),
+    'res\r\n'.repeat(7200) + 'output-end',
+  ]
+  const source = { ...session, id: 'volume-source', snapshotEvents: () => [
+    { type: 'turn/start', data: { turn: 7 } },
+    { type: 'user/message', data: { source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'NOT-RUNTIME' }] } },
+    { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: payloads[0] }] } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'reasoning', text: 'NOT-REASONING' }, { type: 'text', text: payloads[1] }] } } },
+    { type: 'tool/call', data: { name: 'test-tool', arguments: payloads[2] } },
+    { type: 'tool/result', data: { message: { content: [{ type: 'text', text: payloads[3] }] } } },
+  ] }
+  const args = { summary: 'Test | preview\n<row> ' + '🧭'.repeat(110), nextPrompt: 'Check the exact evidence.' }
+  const exported = await handoff.execute(args, titleExec(source))
+  const chainDir = join(legacyDirectory, 'chains', exported.continuity.id)
+  const [hop] = JSON.parse(await readFile(join(chainDir, 'chain.json'), 'utf8')).hops
+  const paths = hop.transcriptPaths
+  assert.ok(paths.length > 12)
+  assert.equal(exported.transcriptPath, join(chainDir, '0001-transcript.md'))
+  assert.equal(paths[0], exported.transcriptPath)
+  assert.equal(paths[1], join(chainDir, '0001-transcript-002.md'))
+  const volumes = await Promise.all(paths.map(path => readFile(path, 'utf8')))
+  assert.ok(volumes.every(text => text.length > 0 && text.length <= 10000 && !text.endsWith('\r')))
+  const body = volumes.join('')
+  assert.doesNotMatch(body, /characters omitted|NOT-RUNTIME|NOT-REASONING|�/)
+  let position = -1
+  for (const part of ['## Turn 7', ...payloads]) {
+    const offset = body.indexOf(part)
+    assert.ok(offset > position, 'preserve event order and complete text')
+    assert.equal(body.lastIndexOf(part), offset, 'no overlap or repeated event text')
+    position = offset
+  }
+  const prompt = promptedRequest.content[0].text
+  assert.match(prompt, /current handoff, then the chain index, once each/)
+  assert.match(prompt, /Reuse unchanged material.*specific gap.*not whole transcripts/)
+  assert.ok(prompt.includes(args.summary) && prompt.includes(args.nextPrompt))
+  assert.doesNotMatch(prompt, /middle-evidence|output-end|user-end/)
+  assert.equal(Array.from(hop.summary).length, 96)
+  const index = await readFile(exported.continuity.indexPath, 'utf8')
+  assert.match(index, /Test +preview &lt;row&gt;/)
+  assert.doesNotMatch(index, /�/)
+  assert.ok(index.includes(`共 ${paths.length} 卷`) && index.includes('0001-transcript*.md'))
+  assert.ok((await readFile(exported.handoffPath, 'utf8')).includes(`${paths.length} volumes`))
+  const retry = await handoff.execute(args, titleExec(source))
+  assert.equal(retry.status, 'reused')
+  assert.equal(retry.transcriptPath, paths[0])
+  assert.ok(retry.message.includes(`${paths.length} volumes`))
+
+  // Even an orphaned later volume reserves the entire old prefix.
+  const orphan = join(chainDir, '0002-transcript-002.md')
+  await writeFile(orphan, 'do not overwrite')
+  const next = await handoff.execute(args, titleExec({ ...source, id: exported.newSessionId }))
+  assert.equal(await readFile(orphan, 'utf8'), 'do not overwrite')
+  assert.match(next.transcriptPath, /0002-[a-f0-9-]+-transcript\.md$/u)
+
+  const filtered = await makeTool({ transcriptToolOutput: false })
+  const privateCopy = await filtered.execute(args, titleExec({ ...source, id: 'private' }))
+  const privateText = await readFile(privateCopy.transcriptPath, 'utf8')
+  assert.ok(privateText.includes('middle-evidence'))
+  assert.doesNotMatch(privateText, /test-tool|```end|output-end|NOT-REASONING/)
+  const disabled = await makeTool({ transcript: false })
+  const without = await disabled.execute(args, titleExec({ ...source, id: 'disabled' }))
+  assert.equal(without.transcriptPath, null)
+  assert.doesNotMatch(await readFile(without.handoffPath, 'utf8'), /## 完整转录/)
+
+  // Fail after at least one volume was written: no falsely complete reference,
+  // no partial files left behind and no interruption to the handoff itself.
+  const broken = { ...source, id: 'broken-export', snapshotEvents: () => [
+    ...source.snapshotEvents(), { type: 'tool/call', data: { arguments: { invalid: 1n } } },
+  ] }
+  const failed = await handoff.execute(args, titleExec(broken))
+  assert.equal(failed.status, 'created')
+  assert.equal(failed.transcriptPath, null)
+  assert.match(failed.message, /Export failed/)
+  assert.match(await readFile(failed.continuity.indexPath, 'utf8'), /转录写入失败/)
+  assert.ok(!(await readdir(join(legacyDirectory, 'chains', failed.continuity.id))).some(name => name.includes('transcript')))
+}
 
 // Compatibility: a DSH build that exposes only the hard requirements (tools,
 // systemPrompt and sessionProjections) must still activate. Missing optional services produce warnings,

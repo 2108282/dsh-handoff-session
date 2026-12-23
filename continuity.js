@@ -1,9 +1,58 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
-import { join, resolve } from 'node:path'
+import { lstat, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
 
 const MAX_TITLE = 160
+const MAX_SUMMARY = 96
 const queues = new Map()
+
+/** A bounded, single-line search hint, never a replacement for the handoff. */
+export function hopSummary(value) {
+  const text = String(value ?? '').replace(/\s+/gu, ' ').trim()
+  const preview = Array.from(text.slice(0, 2 * (MAX_SUMMARY + 1)))
+  return preview.length > MAX_SUMMARY ? `${preview.slice(0, MAX_SUMMARY - 1).join('')}…` : text
+}
+
+function documentSummary(text) {
+  const heading = /^## (?:当前状态|Current state)[ \t]*$/mu.exec(text)
+  if (!heading) return ''
+  const section = text.slice(heading.index + heading[0].length).split(/^## |^- (?:新会话|New session): /mu, 1)[0]
+  return hopSummary(section)
+}
+
+// Older manifests lack summaries. Read only generated documents in this chain
+// (or its legacy root), once. Never open transcripts or follow arbitrary paths.
+async function backfillSummaries(continuity, directory) {
+  for (const hop of continuity.chain.hops) {
+    if (hop.summary !== undefined || typeof hop.handoffPath !== 'string') continue
+    const root = hop.imported ? directory : continuity.chainDirectory
+    const pattern = hop.imported ? /^handoff-.+\.md$/u : /^\d{4,}(?:-[a-f0-9-]+)?-handoff\.md$/u
+    if (resolve(dirname(hop.handoffPath)) !== resolve(root) || !pattern.test(basename(hop.handoffPath)) || hop.handoffPath.endsWith('.transcript.md')) continue
+    try {
+      const info = await lstat(hop.handoffPath)
+      if (info.isFile() && info.size <= 2_000_000) {
+        hop.summary = documentSummary(await readFile(hop.handoffPath, 'utf8'))
+      }
+    } catch {
+      // A missing optional preview must not prevent recovery of a valid receipt.
+    }
+  }
+}
+
+const plain = value => String(value ?? '').replace(/[\r\n\t|]+/gu, ' ').replace(/`/gu, '\\`')
+const indexText = value => plain(value).replace(/[<>]/gu, c => c === '<' ? '&lt;' : '&gt;')
+
+/** Keep the first path compatible; expose all volumes without a long path list. */
+export function transcriptReference(hop, language = 'zh') {
+  const en = language === 'en'
+  if (hop.transcriptFailed) return en ? 'Export failed; no complete transcript.' : '转录写入失败，无完整副本'
+  if (!hop.transcriptPath) return en ? 'Unavailable' : '（未生成或不可用）'
+  const first = `\`${plain(hop.transcriptPath)}\``
+  const count = hop.transcriptPaths?.length ?? 1
+  if (count <= 1) return first
+  const glob = plain(basename(hop.transcriptPath).replace(/\.md$/u, '*.md'))
+  return en ? `${first} (${count} volumes: \`${glob}\`)` : `${first}（共 ${count} 卷：\`${glob}\`）`
+}
 
 // Serialize related handoffs in one directory, including across source Sessions.
 export async function withContinuityLock(directory, action) {
@@ -94,7 +143,7 @@ async function legacyHandoffs(directory, cwd, warnings) {
       } catch (error) {
         if (error?.code !== 'ENOENT') warnings.push(`Legacy transcript unavailable at ${sidecar}: ${String(error)}`)
       }
-      records.push({ sourceSessionId, targetSessionId, createdAt, handoffPath: path, transcriptPath, imported: true })
+      records.push({ sourceSessionId, targetSessionId, createdAt, handoffPath: path, transcriptPath, imported: true, summary: documentSummary(text) })
     } catch (error) {
       warnings.push(`Legacy history search could not read ${path}: ${String(error)}; no legacy records were imported.`)
       return []
@@ -157,7 +206,7 @@ export async function resolveContinuity(directory, sessionId, requested, cwd, fa
     const now = new Date().toISOString()
     chain = {
       version: 1, id: chainId,
-      title: title || String(fallbackTitle ?? '').replace(/\s+/gu, ' ').trim().slice(0, MAX_TITLE) || 'Session handoff',
+      title: title || String(fallbackTitle ?? '').replace(/\s+/gu, ' ').trim().slice(0, MAX_TITLE).replace(/[\uD800-\uDBFF]$/u, '') || 'Session handoff',
       createdAt: now, updatedAt: now, hops: [],
     }
   }
@@ -181,6 +230,7 @@ export async function resolveContinuity(directory, sessionId, requested, cwd, fa
     }
     await saveContinuity(continuity)
   }
+  await backfillSummaries(continuity, directory)
   if (chain.legacyHistoryChecked === true) return continuity
 
   const warnings = []
@@ -226,22 +276,21 @@ export async function resolveContinuity(directory, sessionId, requested, cwd, fa
 }
 
 function chainIndexMarkdown(chain) {
-  const plain = value => String(value ?? '').replace(/[\r\n\t|]+/gu, ' ').replace(/`/gu, '\\`')
   const lines = [
-    `# 跨 Session 任务：${plain(chain.title)}`, '',
+    `# 跨 Session 任务：${indexText(chain.title)}`, '',
     `- 链 ID：\`${chain.id}\``, `- 创建时间：${chain.createdAt}`, `- 最近更新：${chain.updatedAt}`, '',
-    '| 顺序 | 来源 Session | 新 Session | 上一轮 | 交接文档 | 转录 | 备注 |',
-    '|---:|---|---|---:|---|---|---|',
+    '| 顺序 | 工作摘要 | 来源 Session | 新 Session | 上一轮 | 交接文档 | 转录 | 备注 |',
+    '|---:|---|---|---|---:|---|---|---|',
   ]
   for (const hop of [...chain.hops].sort((a, b) => a.sequence - b.sequence)) {
     const parent = hop.parentHop === null ? '—' : String(hop.parentHop).padStart(4, '0')
-    const transcript = hop.transcriptPath === null ? '（未生成或不可用）' : `\`${plain(hop.transcriptPath)}\``
+    const summary = indexText(hopSummary(hop.summary)) || '—'
     const note = hop.imported ? '补入的旧交接，原文件保留' : hop.originalSequence !== undefined ? `原记录编号 ${String(hop.originalSequence).padStart(4, '0')}` : ''
-    lines.push(`| ${String(hop.sequence).padStart(4, '0')} | \`${plain(hop.sourceSessionId)}\` | \`${plain(hop.targetSessionId)}\` | ${parent} | \`${plain(hop.handoffPath)}\` | ${transcript} | ${note} |`)
+    lines.push(`| ${String(hop.sequence).padStart(4, '0')} | ${summary} | \`${plain(hop.sourceSessionId)}\` | \`${plain(hop.targetSessionId)}\` | ${parent} | \`${plain(hop.handoffPath)}\` | ${transcriptReference(hop)} | ${note} |`)
   }
   if (chain.hops.some(hop => hop.originalSequence !== undefined)) lines.push('', '已补入建链之前的交接，顺序以本索引为准。历史文档正文和文件名保留原编号，未改写。')
   if (chain.historyWarnings?.length) lines.push('', '## 历史回溯提示', '', ...chain.historyWarnings.map(warning => `- ${plain(warning)}`))
-  lines.push('', '按顺序查看交接；旧 transcript 仅在当前 handoff 缺少细节时按需 read/grep，不要整份载入上下文。', '')
+  lines.push('', '摘要仅用于定位。缺少具体细节时，按上一轮关系检索对应文档或转录卷，只读命中片段。', '')
   return lines.join('\n')
 }
 
