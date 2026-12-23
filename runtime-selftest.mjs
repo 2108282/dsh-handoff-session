@@ -77,7 +77,41 @@ try {
     assert.equal(view.newSessionId, 'test-target')
     assert.equal(snapshot.meta.sessionHandoffPressure.error, false)
     assert.equal(tools.get('session_handoff')?.name, 'session_handoff')
-    assert.match(contexts.get('session-handoff-pressure').text({ agent: { session } }), /context="65%"/)
+    const completedPressure = contexts.get('session-handoff-pressure').text({ agent: { session } })
+    assert.match(completedPressure, /status="completed"/)
+    assert.match(completedPressure, /do not call session_handoff again/)
+    assert.doesNotMatch(completedPressure, /65%|cache_read|cumulative_tokens/)
+
+    // Low-pressure replay keeps exact UI projection counts while emitting one invariant prompt text.
+    const lowHeader = { id: `isolated-low-test-${generation}`, version: 1, createdAt: 0, isSeeded: false }
+    const makeLowSession = (stepCount) => {
+      const lowRows = [
+        ['turn/start', { turn: 1 }],
+        ['request/context', { provider: 'test', model: 'test', contextWindow: 100000 }],
+      ]
+      for (let s = 1; s <= stepCount; s++) {
+        lowRows.push(['step/start', { turn: 1, step: s }])
+        lowRows.push(['assistant/message', { usage: { inputTokens: 2000 + s * 300, cacheReadTokens: s * 200, outputTokens: 50 } }])
+      }
+      const lowData = new ReadonlyArraySessionData({
+        header: lowHeader, inheritedEventCount: 0,
+        events: lowRows.map(([type, payload], seq) => ({ type, data: payload, seq, time: seq })),
+      }, ctx.get('sessionData'))
+      return { header: lowHeader, id: lowHeader.id, readonlyView: () => lowData, get seq() { return lowData.seq } }
+    }
+    const lowStep1 = makeLowSession(1)
+    const lowStep5 = makeLowSession(5)
+    const lowView1 = projections.getProjections(lowStep1).values.sessionHandoffPressure
+    const lowView5 = projections.getProjections(lowStep5).values.sessionHandoffPressure
+    assert.equal(lowView1.step, 1)
+    assert.equal(lowView5.step, 5)
+    assert.equal(lowView5.level, 'low')
+    assert.ok(lowView5.totalTokens > lowView1.totalTokens)
+    const lowText1 = contexts.get('session-handoff-pressure').text({ agent: { session: lowStep1 } })
+    const lowText5 = contexts.get('session-handoff-pressure').text({ agent: { session: lowStep5 } })
+    assert.match(lowText1, /level="low"/)
+    assert.equal(lowText1, lowText5, 'low-level runtime prompt remains invariant across steps')
+
     await plugin.dispose()
     assert.equal(projections.getProjections(session).values.sessionHandoffPressure, undefined)
     assert.equal(tools.size, 0)

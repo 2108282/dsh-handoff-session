@@ -280,26 +280,143 @@ folded = projection.apply(folded, { type: 'tool/result', data: { message: { tool
 assert.equal(folded.handoffSucceeded, true)
 assert.equal(folded.newSessionId, 'new-session-1')
 
-// The model-facing context reflects "recommended" at 22 turns / 677 steps.
+// The model-facing context reflects "recommended" at 22 turns / 677 steps
+// using deterministic 5-step bucketing without per-step token/percentage noise.
 const pressure = pressureContext.text({ agent: { session } })
 assert.match(pressure, /<session-pressure /)
-assert.match(pressure, /turn="22"/)
-assert.match(pressure, /step="677"/)
-assert.match(pressure, /level: recommended/)
-assert.match(pressure, /handoff: recommended/)
-assert.match(pressure, /cache_read="98%"/)
+assert.match(pressure, /level="recommended"/)
+assert.match(pressure, /step="675\+"/)
+assert.match(pressure, /handoff: recommended — call session_handoff at the next durable checkpoint\./)
+assert.doesNotMatch(pressure, /cache_read|cumulative_tokens|context_tokens|signals:|31200|24%/)
+assert.equal(pressureContext.text({ agent: { session } }), pressure, 'repeated evaluation in the same step is invariant')
+
+// UI projection continues to expose exact live counters regardless of model text denoising.
+const fullView = projection.wire.view(state)
+assert.equal(fullView.turn, 22)
+assert.equal(fullView.step, 677)
+assert.equal(fullView.totalTokens, 55_500_000)
+assert.equal(fullView.ratio, 31200 / 128000)
+assert.equal(fullView.level, 'recommended')
 
 const policy = policySection.text()
 assert.match(policy, /session_handoff/)
 assert.match(policy, /recommended at turn 20/)
+assert.match(policy, /half-applied.*known and recorded.*next unit of work/s)
+assert.match(policy, /Never call mid-step, for a trivial session, or from a subagent Session/)
+assert.match(policy, /Stop once it returns successfully/)
+assert.match(policy, /multiSessionTask/)
+assert.match(policy, /agentPreset/)
+assert.match(policy, /subagents: "interrupt"/)
+assert.ok(policy.length < 2500, `policyText should stay concise (got ${policy.length} chars)`)
 
 // Volatile threshold edits are read by the prompt context, policy, and Client
 // projection without restarting the Host plugin.
 configuredTurnsSoft = 23
 assert.match(policySection.text(), /recommended at turn 23/)
-assert.match(pressureContext.text({ agent: { session } }), /turn>=23/)
 assert.equal(projection.wire.view(state).metrics[0].level, 'watch')
-configuredTurnsSoft = 20
+
+// Exercise all denoised pressureText states and transitions on a snapshot of state.
+const savedState = { ...state, handoffPending: [...state.handoffPending] }
+try {
+  // 1. Low level: 20 steps with changing turn/step/tokens/cache produce 1 invariant text.
+  const lowOutputs = new Set()
+  for (let i = 1; i <= 20; i++) {
+    state.turn = i <= 10 ? 1 : 2
+    state.step = i
+    state.lastInputTokens = 1000 + i * 500
+    state.totalTokens = i * 50000
+    state.inputTokens = i * 20000
+    state.cacheReadTokens = i * 15000
+    state.handoffPending = []
+    state.handoffSucceeded = false
+    const text = pressureContext.text({ agent: { session } })
+    assert.match(text, /level="low"/)
+    assert.doesNotMatch(text, /cache_read|cumulative_tokens|context_tokens|signals:|%|\bturn=|\bstep=/)
+    lowOutputs.add(text)
+  }
+  assert.equal(lowOutputs.size, 1, 'low level must emit one invariant text across 20 steps')
+
+  // 2. Watch level: entry emits a distinct text, then remains invariant across steps.
+  const watchOutputs = new Set()
+  for (let s = 250; s < 260; s++) {
+    state.turn = 10
+    state.step = s
+    state.lastInputTokens = 52000 + s * 10
+    state.totalTokens += 10000
+    const text = pressureContext.text({ agent: { session } })
+    assert.match(text, /level="watch"/)
+    assert.doesNotMatch(text, /cache_read|cumulative_tokens|context_tokens|signals:|%|\bturn=|\bstep=/)
+    watchOutputs.add(text)
+  }
+  assert.equal(watchOutputs.size, 1, 'watch level must stay invariant within watch')
+  assert.notEqual([...watchOutputs][0], [...lowOutputs][0])
+
+  // 3. Downgrade recovery: watch -> low and turn-driven recommended -> watch.
+  state.turn = 1
+  state.step = 249
+  state.lastInputTokens = 1000
+  assert.equal(pressureContext.text({ agent: { session } }), [...lowOutputs][0])
+
+  state.turn = 22
+  state.step = 10
+  configuredTurnsSoft = 20
+  assert.match(pressureContext.text({ agent: { session } }), /level="recommended"/)
+  configuredTurnsSoft = 23
+  assert.match(pressureContext.text({ agent: { session } }), /level="watch"/)
+  configuredTurnsSoft = 20
+
+  // 4. Recommended level: deterministic 5-step buckets.
+  state.turn = 20
+  const bucketA = []
+  for (let s = 500; s <= 504; s++) {
+    state.step = s
+    bucketA.push(pressureContext.text({ agent: { session } }))
+  }
+  assert.equal(new Set(bucketA).size, 1, 'steps 500..504 share one recommended bucket')
+  assert.match(bucketA[0], /step="500\+"/)
+  state.step = 505
+  const bucketB = pressureContext.text({ agent: { session } })
+  assert.notEqual(bucketB, bucketA[0], 'step 505 advances to the next recommended bucket')
+  assert.match(bucketB, /step="505\+"/)
+
+  // 5. Urgent level: changes every step to keep reminding.
+  const urgentTexts = []
+  for (let s = 900; s <= 902; s++) {
+    state.step = s
+    const text = pressureContext.text({ agent: { session } })
+    assert.match(text, /level="urgent"/)
+    assert.match(text, new RegExp(`step="${s}"`))
+    urgentTexts.push(text)
+  }
+  assert.equal(new Set(urgentTexts).size, 3, 'urgent level updates every step')
+
+  // 6. Pending & succeeded precedence and failure recovery.
+  state.handoffPending = ['call-pending']
+  const pendingAt902 = pressureContext.text({ agent: { session } })
+  state.step = 903
+  const pendingAt903 = pressureContext.text({ agent: { session } })
+  assert.equal(pendingAt902, pendingAt903, 'pending status stays stable across steps')
+  assert.match(pendingAt902, /status="pending"/)
+  assert.match(pendingAt902, /do not start another/)
+
+  // Pending failure restores urgent reminder.
+  state.handoffPending = []
+  assert.match(pressureContext.text({ agent: { session } }), /level="urgent"/)
+
+  // Succeeded overrides pending and urgent, and stays invariant across threshold changes.
+  state.handoffPending = ['call-pending']
+  state.handoffSucceeded = true
+  const doneText = pressureContext.text({ agent: { session } })
+  assert.match(doneText, /status="completed"/)
+  assert.match(doneText, /do not call session_handoff again/)
+  configuredTurnsSoft = 1
+  state.step = 999
+  assert.equal(pressureContext.text({ agent: { session } }), doneText)
+} finally {
+  Object.assign(state, savedState)
+  state.handoffPending = [...savedState.handoffPending]
+  configuredTurnsSoft = 20
+}
 
 // Exercise the full handoff.
 const result = await tool.execute(

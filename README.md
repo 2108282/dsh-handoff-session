@@ -7,12 +7,18 @@ DeepSeek Harness 的 Host + Client 插件：在长会话开始“降智”前，
 ## 它做了什么
 
 1. **压力投影**：折叠每个会话的 `turn/start`、`step/start`、`request/context`、`assistant/message`、`tool/call`、`tool/result` 事件，得到轮数、步数、上下文占用、累计 token、缓存命中率。
-2. **动态提示**：每次请求都会在运行时上下文里加入一段 `<session-pressure>`，告诉模型当前压力和 `level`（`low` / `watch` / `recommended` / `urgent`）。
+2. **动态提示**：运行时上下文按状态分级注入 `<session-pressure>`：`low` 与 `watch` 保持固定短文本，仅在进入等级时由 DSH 自动去重注入（不再每步输出变化的轮数、步数、百分比、缓存或累计 token）；`recommended` 按每 5 个累计步数周期短提醒；`urgent` 每步提醒；`pending` / `completed` 高优先级固定短文本明确禁止重复调用。
 3. **策略段**：系统提示里加入“会话寿命与交接”规则，在 `recommended` / `urgent` 或用户明确要求交接时，于可持久化检查点调用工具。
 4. **交接工具**：`session_handoff` 先持久化 `preparing` 状态，调用原生 `drainDescendants` 关闭当前精确 root 的准入并等待整棵后代树停止（含孙级与启动中的子智能体，最多等待 30 秒）。确认停止后，才做最终子智能体快照，把目标、现状、已完成、待办、决策、关键文件、验证结果写进 `<cwd>/.dsh/handoffs/chains/<chain-id>/<编号>-handoff.md`，同时写一份可检索的 `<编号>-transcript.md`；每次自动建链或续链，旧交接按明确 Session 关系补入索引并保留原文件。每个没跑完的子智能体会生成自包含的接手提示词；随后才创建或续接新会话，发送“读交接文档 + 索引 + 继续指令”，最后结束旧回合。新会话先读本轮交接，缺细节时再按需 `grep` 历史转录，不会整份塞进上下文。
 5. **界面**：`client.js` 在输入框下方右侧只放一个 6px 状态点 + “会话交接”四个字，不占图标位、不挡内置状态。状态点的颜色随压力从绿 → 蓝 → 琥珀 → 红逐级变化（绿=健康、蓝=留意、琥珀=建议交接、红=尽快交接；交接中为琥珀色脉冲，完成后变回绿色），「会话交接」四个字的颜色也跟着同一套等级色走；配色只用 DSH 调色板里真实存在的 token（`--dsw-alias-state-success/warn/error-primary` 与 `--dsw-static-blue-500`），不再用会被解析成近黑色的 `--dsw-alias-brand-primary`。点这四个字展开面板，能看到三项阈值进度。点“现在交接”会直接把交接指令填进输入框并发送，不需要复制提示词；这条指令可以在面板里「编辑」改成自己的说法，也可以在配置里设 `handoffPrompt`。交接完成后会自动切到新会话，也可以手动点“打开新会话”。
 
 新会话不会看到旧对话，所以工具参数里的 `summary` 和 `nextPrompt` 必须是自包含的。
+
+## 0.9.11 更新
+
+- **模型提示降噪**：`pressureText()` 改为对 `low`、`watch` 与 `pending` / `completed` 输出无每步变动计数/百分比/token 的固定短文本，配合 DSH `RuntimeContextProjection` 自动去重消除低压力阶段的重复整段注入；`recommended` 按累计步数每 5 步确定性分桶提醒，`urgent` 保留累计 `step` 每步提醒，`pending` / `completed` 优先级高于压力等级并明确禁止重复交接。
+- **静态策略精简**：压缩 `policyText()` 冗余措辞（保留实时阈值展示及全部安全检查点、禁用范围、预设透传、自动建链与子智能体整树停止规则）。
+- **保持不变**：后台事件折叠、实时 token/缓存统计、Client UI 实时投影与手动交接提示词、阈值配置、工具 schema、交接链路及子智能体准入拦截逻辑均未修改；本次仅更新 GitHub 代码与版本号，不发布 npm。
 
 ## 0.9.10 更新
 

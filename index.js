@@ -253,15 +253,6 @@ function normalizeConfig(raw) {
   }
 }
 
-/** A compact human-readable token count. */
-function formatTokens(value) {
-  if (!Number.isFinite(value) || value <= 0) return '0'
-  if (value >= 1e9) return `${(value / 1e9).toFixed(1)}B`
-  if (value >= 1e6) return `${(value / 1e6).toFixed(1)}M`
-  if (value >= 1e3) return `${(value / 1e3).toFixed(1)}k`
-  return String(Math.round(value))
-}
-
 /** The pressure level implied by one metric against its watch/soft/urgent thresholds. */
 function metricLevel(value, watch, soft, urgent) {
   if (value >= urgent) return 'urgent'
@@ -289,61 +280,74 @@ function assess(state, config) {
   return { level, ratio, turnLevel, stepLevel, contextLevel, signals }
 }
 
-/** Build the model-facing pressure block. Empty string means "say nothing". */
-function pressureText(state, assessment, config) {
+/**
+ * Build the model-facing pressure block. Empty string means "say nothing".
+ * Keep low/watch and pending/completed texts invariant across ordinary step/token
+ * increments so DSH's RuntimeContextProjection deduplicates repeated snapshots.
+ */
+function pressureText(state, assessment) {
   if (state === undefined) return ''
-  const percent = Math.round(assessment.ratio * 100)
-  const attributes = [
-    `turn="${state.turn}"`,
-    `step="${state.step}"`,
-    `context="${percent}%"`,
-    `context_tokens="${state.lastInputTokens}${state.contextWindow > 0 ? `/${state.contextWindow}` : ''}"`,
-    `cumulative_tokens="${formatTokens(state.totalTokens)}"`,
-  ]
-  if (state.inputTokens > 0 && state.cacheReadTokens >= 0) {
-    attributes.push(`cache_read="${Math.round((state.cacheReadTokens / state.inputTokens) * 100)}%"`)
-  }
-
-  const lines = [`<session-pressure ${attributes.join(' ')}>`, `level: ${assessment.level}`]
   if (state.handoffSucceeded) {
-    lines.push('handoff: already completed in this session; do not call session_handoff again.')
-  } else if (state.handoffPending.length > 0) {
-    lines.push('handoff: a session_handoff call is already pending; do not start another.')
-  } else if (assessment.level === 'urgent') {
-    lines.push('handoff: urgent — finish the current atomic action, then call session_handoff before starting anything new.')
-  } else if (assessment.level === 'recommended') {
-    lines.push('handoff: recommended — call session_handoff at the next durable checkpoint.')
-  } else if (assessment.level === 'watch') {
-    lines.push('handoff: watch — keep the next durable checkpoint in mind; do not interrupt atomic work.')
-  } else {
-    lines.push('handoff: not needed yet; keep working.')
+    return [
+      '<session-pressure status="completed">',
+      'handoff: already completed in this session; do not call session_handoff again.',
+      '</session-pressure>',
+    ].join('\n')
   }
-  if (assessment.signals.length > 0) lines.push(`signals: ${assessment.signals.join(', ')}`)
-  lines.push(`thresholds: recommended at turn>=${config.turnsSoft}, step>=${config.stepsSoft}, context>=${Math.round(config.contextSoft * 100)}%; urgent at turn>=${config.turnsUrgent}, step>=${config.stepsUrgent}, context>=${Math.round(config.contextUrgent * 100)}%`)
-  lines.push('</session-pressure>')
-  return lines.join('\n')
+  const hasPending = Array.isArray(state.handoffPending)
+    ? state.handoffPending.length > 0
+    : Boolean(state.handoffPending)
+  if (hasPending) {
+    return [
+      '<session-pressure status="pending">',
+      'handoff: a session_handoff call is already pending; do not start another.',
+      '</session-pressure>',
+    ].join('\n')
+  }
+  const step = Math.max(0, Math.floor(Number(state.step) || 0))
+  if (assessment.level === 'urgent') {
+    return [
+      `<session-pressure level="urgent" step="${step}">`,
+      'handoff: urgent — finish the current atomic action, then call session_handoff before starting anything new.',
+      '</session-pressure>',
+    ].join('\n')
+  }
+  if (assessment.level === 'recommended') {
+    const bucketStart = Math.floor(step / 5) * 5
+    return [
+      `<session-pressure level="recommended" step="${bucketStart}+">`,
+      'handoff: recommended — call session_handoff at the next durable checkpoint.',
+      '</session-pressure>',
+    ].join('\n')
+  }
+  if (assessment.level === 'watch') {
+    return [
+      '<session-pressure level="watch">',
+      'handoff: watch — keep the next durable checkpoint in mind; do not interrupt atomic work.',
+      '</session-pressure>',
+    ].join('\n')
+  }
+  return [
+    '<session-pressure level="low">',
+    'handoff: not needed yet; keep working.',
+    '</session-pressure>',
+  ].join('\n')
 }
 
 /** Static policy section shown in every system prompt. */
 function policyText(config) {
   return `## Session longevity and handoff
 
-Long sessions accumulate context and degrade reasoning quality. The host publishes a \`<session-pressure>\` block with the current turn, step, context usage, and a level: \`low\`, \`watch\`, \`recommended\`, or \`urgent\`.
-
-When the level is \`recommended\` or \`urgent\` AND the work is at a durable checkpoint, call \`session_handoff\` exactly once. A durable checkpoint means:
+The host publishes a \`<session-pressure>\` block indicating pressure level (\`low\`, \`watch\`, \`recommended\`, \`urgent\`) or handoff status (\`pending\`, \`completed\`). When \`recommended\` or \`urgent\` (or requested by the user) AND at a durable checkpoint, call \`session_handoff\` once:
 - no file edit is half-applied and no long command is still running;
-- the test/build state is known and recorded;
-- the next unit of work can be stated without re-reading the whole conversation.
+- test/build state is known and recorded;
+- the next unit of work can be stated without re-reading the conversation.
 
-Before calling, fill the handoff completely: goal, current state, completed work, remaining work, decisions and constraints, key files, verification, and a self-contained next prompt. The next Session cannot see this conversation, so the next prompt must stand on its own.
+Fill all relevant fields (goal, current state, completed, remaining, decisions/constraints, key files, verification) and a self-contained \`nextPrompt\` (the next Session cannot see this history). \`session_handoff\` writes a Markdown handoff plus searchable transcript sidecar, opens a fresh Session in the same cwd, sends the continuation prompt, and ends this turn; the fresh Session reads the handoff first and greps the transcript only when a detail is missing. Stop once it returns successfully (the new Session has started). Never call mid-step, for a trivial session, or from a subagent Session.
 
-\`session_handoff\` writes a Markdown handoff plus a searchable transcript sidecar, opens a fresh Session in the same working directory, sends the continuation prompt, and ends this turn. The fresh Session reads the handoff first and greps the transcript only when a detail is missing. After it returns successfully, stop: the new Session has already started. Do not call it mid-step, do not call it for a trivial session, and never call it from a subagent Session.
+Every handoff (including manual) auto-creates/continues a handoff chain; \`multiSessionTask: { title }\` only names a new chain and omitting it never disables indexing. Unindexed handoffs link only by exact source/target Session ids. The fresh Session receives a chain index and paths (no automatic @ refs) and reads prior files only when needed; report any history-recovery warnings instead of claiming full history. When a next-Session mode is named (e.g. \`agentPreset: "ptc"\`), pass that exact id as \`agentPreset\`; omit it only when inheriting the current mode.
 
-Every handoff, including a manual request, automatically creates or continues a file-based handoff chain. \`multiSessionTask: { title: "..." }\` is optional and only supplies a title when creating a chain; omitting it never disables indexing. Existing unindexed handoffs are linked only through exact source/target Session ids. The fresh Session receives a chain index and file paths, not automatic @ references; it should read prior handoff/transcript files only when needed. Report any history-recovery warnings instead of claiming the chain covers all history.
-
-When the handoff request names a next-Session mode (for example \`agentPreset: "ptc"\`), pass that exact id as the \`agentPreset\` argument. Omit \`agentPreset\` only when the request says to inherit the current mode.
-
-Safe handoff requires \`subagents: "interrupt"\`: it closes the exact old subagent tree, waits for startup and cleanup to settle, then snapshots final progress. A pending stop timeout starts no successor task; a new user request may retry waiting on that barrier. A native stop failure remains blocked: inspect and stop the failed work, then manually continue in a fresh Session. Legacy \`keep\` / \`off\` modes refuse handoff with an actionable error instead of silently changing their behavior. The cutoff cannot be undone on this live root. The fresh Session re-dispatches unfinished tasks with new subagents. Late child messages are archived and never authorize the old parent to continue. A new user request can authorize one old-parent turn, but cannot reopen that tree. Do not rely on the fresh Session being able to message the old children directly.
+Safe handoff requires \`subagents: "interrupt"\` (legacy \`keep\`/\`off\` refuse with an error without changing config): it closes the exact old subagent tree, waits for startup/cleanup, then snapshots progress. A stop timeout starts no successor (a new user request may retry the barrier); a native stop failure stays blocked—inspect/stop the failed work and manually continue in a fresh Session. The cutoff on this live root is irreversible: late child messages are archived and never authorize continuation; a new user request authorizes one old-parent turn without reopening that tree. The fresh Session re-dispatches unfinished tasks with new subagents and cannot message old children directly.
 
 Current thresholds: recommended at turn ${config.turnsSoft}, step ${config.stepsSoft}, or context ${Math.round(config.contextSoft * 100)}%; urgent at turn ${config.turnsUrgent}, step ${config.stepsUrgent}, or context ${Math.round(config.contextUrgent * 100)}%.`
 }
