@@ -884,14 +884,36 @@ function stringList(value) {
   return value.filter((item) => typeof item === 'string' && item.trim() !== '').map((item) => item.trim())
 }
 
-/** Find the workspace that owns this cwd, if any. */
-function workspaceFor(ctx, cwd) {
+/** Resolve a workspace's main directory across DSH 0.3.x (`path`) and 0.4.x (`environments.mainDirectory`). */
+function workspaceDirectory(ctx, workspace) {
+  if (workspace === undefined || workspace === null) return undefined
+  if (typeof workspace.path === 'string' && workspace.path !== '') return workspace.path
+  const environmentId = workspace.defaultEnvironmentId
+  if (typeof environmentId !== 'string' || environmentId === '') return undefined
+  try {
+    const directory = serviceOf(ctx, 'workspaceRegistry')?.environments?.mainDirectory?.(environmentId)
+    return typeof directory === 'string' && directory !== '' ? directory : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Find the workspace that owns this session or cwd, if any. */
+function workspaceFor(ctx, cwd, sessionId) {
   try {
     const workspaces = serviceOf(ctx, 'workspaceRegistry')?.list?.() ?? []
+    if (typeof sessionId === 'string' && sessionId !== '') {
+      const owned = workspaces.find((workspace) =>
+        Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(sessionId),
+      )
+      if (owned !== undefined) return owned
+    }
     const normalize = (value) => String(value).replace(/[\\/]+$/, '').toLowerCase()
     const target = normalize(cwd)
     return workspaces.find((workspace) => {
-      const root = normalize(workspace.path)
+      const directory = workspaceDirectory(ctx, workspace)
+      if (directory === undefined) return false
+      const root = normalize(directory)
       return target === root || target.startsWith(`${root}\\`) || target.startsWith(`${root}/`)
     })
   } catch {
@@ -1339,8 +1361,10 @@ async function performHandoff(options) {
   let created
   let presetDropped = false
   let attachNote
-  const workspace = workspaceFor(ctx, cwd)
-  const sameDirectory = workspace !== undefined && workspace.path.replace(/[\\/]+$/, '').toLowerCase() === cwd.replace(/[\\/]+$/, '').toLowerCase()
+  const workspace = workspaceFor(ctx, cwd, session.id)
+  const workspaceRoot = workspaceDirectory(ctx, workspace)
+  const normalizeDir = (value) => value.replace(/[\\/]+$/, '').toLowerCase()
+  const sameDirectory = workspaceRoot !== undefined && normalizeDir(workspaceRoot) === normalizeDir(cwd)
   const preset = requestedPreset ?? session.header.agentPreset
   const createFreshSession = async () => {
     const request = sameDirectory ? { workspaceId: workspace.id } : { cwd }
@@ -1350,14 +1374,15 @@ async function performHandoff(options) {
       throw new Error('sessionController.create returned no sessionId')
     }
     if (workspace !== undefined && !sameDirectory) {
-      // A workspace only accepts Sessions whose cwd is its own root. When the old
-      // Session ran in a subdirectory (F:\project\notes inside F:\project) the
-      // attach is refused, but the new Session already exists with the right cwd,
-      // so keep it and report the grouping mismatch instead of failing the handoff.
+      // On DSH 0.3.x a workspace only accepts Sessions whose cwd is its own root;
+      // on 0.4.x attachSession attaches any unowned Session to the workspace. If
+      // attach is refused, the new Session already exists with the right cwd, so
+      // keep it and report the grouping mismatch instead of failing the handoff.
       try {
         await workspace.attachSession?.(answer.sessionId)
       } catch (error) {
-        attachNote = `- Workspace: the new Session works in ${cwd}, a subdirectory of the workspace rooted at ${workspace.path}, so DSH keeps it out of that workspace (${String(error)})`
+        const rootLabel = workspaceRoot ?? workspace.id
+        attachNote = `- Workspace: the new Session works in ${cwd}, a subdirectory of the workspace rooted at ${rootLabel}, so DSH keeps it out of that workspace (${String(error)})`
       }
     }
     return answer

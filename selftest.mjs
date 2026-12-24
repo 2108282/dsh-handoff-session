@@ -34,9 +34,10 @@ let drainAction
 let failPromptAfterAcceptance = false
 const acceptedPrompts = new Set()
 let promptDeliveries = 0
-// Workspaces the fixture registry reports; a handoff into a subdirectory of one
-// exercises the refused-attach path.
+// Workspaces and environments the fixture registry reports; a handoff into a
+// subdirectory of one exercises the refused-attach path.
 const workspaces = []
+const environments = new Map()
 
 const state = {
   turn: 22,
@@ -154,7 +155,15 @@ const ctx = {
       return () => {}
     },
   },
-  workspaceRegistry: { list: () => workspaces },
+  workspaceRegistry: {
+    list: () => workspaces,
+    environments: {
+      mainDirectory(id) {
+        if (!environments.has(id)) throw new Error(`no environment has the id '${id}'`)
+        return environments.get(id)
+      },
+    },
+  },
   sessionTitle: {
     get(session) {
       const title = sessionTitles.get(session.id)
@@ -628,6 +637,47 @@ const nestedCwd = await tool.execute(
 assert.equal(nestedCwd.status, 'created')
 assert.match(nestedCwd.message, /subdirectory/)
 workspaces.pop()
+
+// DSH 0.4.x workspaces remove `.path` and expose `.defaultEnvironmentId` via
+// `workspaceRegistry.environments.mainDirectory`, plus `sessionIds` ownership.
+environments.set('env-same', temp)
+environments.set('env-other', temp)
+workspaces.push(
+  { id: 'ws-other', defaultEnvironmentId: 'env-other', sessionIds: [] },
+  { id: 'ws-env-owned', defaultEnvironmentId: 'env-same', sessionIds: [session.id] },
+)
+const envWorkspace = await tool.execute(
+  { summary: 'env workspace', nextPrompt: 'env workspace', forceNew: true },
+  { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(envWorkspace.status, 'created')
+assert.equal(createdRequest.workspaceId, 'ws-env-owned')
+assert.equal(createdRequest.cwd, undefined)
+workspaces.length = 0
+environments.clear()
+
+// On DSH 0.4.x, a subdirectory Session owned by an environment workspace is
+// created with `{ cwd }` and attached via `attachSession`.
+let envAttachedId
+environments.set('env-parent', join(temp, '..'))
+workspaces.push({
+  id: 'ws-env-parent',
+  defaultEnvironmentId: 'env-parent',
+  sessionIds: [session.id],
+  async attachSession(sessionId) {
+    envAttachedId = sessionId
+  },
+})
+const envSubdir = await tool.execute(
+  { summary: 'env subdir', nextPrompt: 'env subdir', forceNew: true },
+  { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
+)
+assert.equal(envSubdir.status, 'created')
+assert.equal(createdRequest.cwd, temp)
+assert.equal(createdRequest.workspaceId, undefined)
+assert.equal(envAttachedId, envSubdir.newSessionId)
+workspaces.length = 0
+environments.clear()
 
 // Explicitly declared cross-Session work gets its own ordered directory. The
 // successor Session is recognized from its persisted session-id link, without

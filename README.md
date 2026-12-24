@@ -14,6 +14,11 @@ DeepSeek Harness 的 Host + Client 插件：在长会话开始“降智”前，
 
 新会话不会看到旧对话，所以工具参数里的 `summary` 和 `nextPrompt` 必须是自包含的。
 
+## 0.9.13 更新
+
+- **适配 DSH 0.4.0-alpha.1 工作区环境模型**：`workspaceFor()` 与新会话创建改为优先按 `workspace.sessionIds` 定位所属工作区，并通过 `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)` 解析主目录，同时保留 `workspace.path` 回退以继续兼容 `0.3.x`。
+- **扩展版本兼容范围**：`engines.dsh` 更新为 `>=0.3.0-alpha.1 <0.5.0-0`，并在 `DSH 0.4.0-alpha.1` 上通过集成与兼容边界校验。
+
 ## 0.9.12 更新
 
 - **转录分卷**：按配置保留消息正文、工具参数和结果，超过 `transcriptMaxChars` 就续写下一卷。默认 120000 是单卷上限，不是总大小限制。旧版已经截掉的内容无法自动恢复。
