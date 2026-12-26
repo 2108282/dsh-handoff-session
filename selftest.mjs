@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply, Config } from './index.js'
-import { reserveContinuityHop, resolveContinuity } from './continuity.js'
+import { persistContinuityHop, reserveContinuityHop, resolveContinuity } from './continuity.js'
 import { admissionPaths } from './admission.js'
 
 const temp = await mkdtemp(join(tmpdir(), 'session-handoff-test-'))
@@ -838,6 +838,139 @@ assert.equal(noRenameApi.status, 'created')
 assert.match(noRenameApi.message, /Title warning: This DSH build has no Session rename API/)
 ctx.sessionController.rename = renameApi
 subagentAvailable = true
+
+// A different conversation changed the profile default. Pin this Session's
+// actual route before the first prompt, independently of the preset picker.
+{
+  const controller = ctx.sessionController
+  const { resolveAgent, prompt } = controller
+  const profileDefault = { provider: 'other', model: 'shared-id', reasoningEffort: 'low' }
+  let sourceChoice = { provider: 'original', model: 'shared-id', reasoningEffort: 'high' }
+  let failSelect = false
+  let globalWrites = 0
+  const choices = new Map()
+  const deliveries = []
+  const source = { session: { ...session, id: 'model-source' }, model: { current: () => sourceChoice } }
+  const exec = { ...titleExec(source.session), agent: source }
+  const args = { summary: 'Keep the model.', nextPrompt: 'Continue.' }
+  ctx.agentPresets = { presetForSession: () => 'minimal' }
+  ctx.llm = { async resolveCallConfig(selection) {
+    if (selection.provider === 'removed') throw new Error('provider unavailable')
+    return { reasoningEffort: 'adapter-default', ...selection }
+  } }
+  controller.selectModel = async () => { globalWrites++ }
+  controller.resolveAgent = async id => ({ agent: { id, model: {
+    current: () => choices.get(id) ?? profileDefault,
+    select(selection) {
+      if (failSelect) throw new Error('selection write failed')
+      choices.set(id, { ...selection })
+    },
+  } } })
+  controller.prompt = async (request, signal) => {
+    deliveries.push(choices.get(request.sessionId) ?? profileDefault)
+    return prompt(request, signal)
+  }
+  try {
+    const first = await tool.execute(args, exec)
+    assert.deepEqual(deliveries[0], sourceChoice, 'do not send the first prompt on the changed default provider')
+    assert.equal(createdRequest.agentPreset, 'minimal', 'the recorded preset supersedes the original header')
+    assert.match(await readFile(first.handoffPath, 'utf8'), /- Agent 预设: `minimal`/)
+    choices.set(first.newSessionId, profileDefault)
+    assert.equal((await tool.execute(args, exec)).status, 'reused')
+    assert.equal(choices.get(first.newSessionId), profileDefault, 'reuse preserves a later user model change')
+
+    sourceChoice = { provider: 'original', model: 'next' }
+    await tool.execute({ ...args, agentPreset: 'ptc', forceNew: true }, exec)
+    assert.equal(createdRequest.agentPreset, 'ptc')
+    assert.deepEqual(deliveries[1], sourceChoice, 'never pin an adapter-supplied effort')
+
+    failSelect = true
+    await assert.rejects(tool.execute({ ...args, forceNew: true }, exec), /selection write failed/)
+    assert.equal(deliveries.length, 2, 'do not silently continue on the default model')
+    const beforeRepair = createdCount
+    failSelect = false
+    const repaired = await tool.execute(args, exec)
+    assert.equal(createdCount, beforeRepair)
+    assert.equal(repaired.status, 'reused')
+    assert.deepEqual(deliveries[2], sourceChoice)
+
+    failPromptAfterAcceptance = true
+    await assert.rejects(tool.execute({ ...args, forceNew: true }, exec), /continuation prompt was rejected/)
+    failPromptAfterAcceptance = false
+    choices.set(promptedRequest.sessionId, profileDefault)
+    await tool.execute(args, exec)
+    assert.equal(choices.get(promptedRequest.sessionId), profileDefault, 'a lost prompt receipt must not reset the model')
+    assert.equal(globalWrites, 0, 'sessionController.selectModel would also overwrite the profile default')
+
+    sourceChoice = { provider: 'removed', model: 'unavailable' }
+    const beforeInvalid = createdCount
+    await assert.rejects(tool.execute({ ...args, forceNew: true }, exec), /provider unavailable/)
+    sourceChoice = { provider: 'original', model: ' ' }
+    await assert.rejects(tool.execute({ ...args, forceNew: true }, exec), /refusing to use the profile default/)
+    assert.equal(createdCount, beforeInvalid)
+
+    const fallback = { provider: 'projected', model: 'chosen' }
+    ctx.sessionProjections.getProjections = () => ({ values: { modelSelection: { lastUsed: profileDefault, next: fallback } } })
+    const projected = titleExec({ ...session, id: 'projected-model-source' })
+    const realResolver = controller.resolveAgent
+    controller.resolveAgent = async () => ({ error: new Error('session resolution failed') })
+    const deliveryCount = deliveries.length
+    await assert.rejects(tool.execute(args, projected), /session resolution failed.*No prompt was sent/)
+    assert.equal(deliveries.length, deliveryCount)
+    controller.resolveAgent = realResolver
+    const recovered = await tool.execute(args, projected)
+    assert.equal(recovered.status, 'reused')
+    assert.deepEqual(deliveries.at(-1), fallback)
+
+    // An upgrade can find a pre-0.9.14 create receipt without modelPending,
+    // or only the handoff footer. A failed recovery must remain retryable.
+    sourceChoice = { provider: 'original', model: 'upgrade' }
+    for (const scenario of ['created', 'pending', 'footer-only', 'prompting']) {
+      const id = `legacy-model-${scenario}`
+      const target = `${id}-target`
+      const call = { ...exec, agent: { ...source, session: { ...session, id } } }
+      const chain = await resolveContinuity(legacyDirectory, id, undefined, temp, 'Upgrade')
+      await mkdir(chain.chainDirectory, { recursive: true })
+      const handoffPath = join(chain.chainDirectory, '0001-handoff.md')
+      await writeFile(handoffPath, `# 会话交接文档\n\n- 新会话: \`${target}\`\n`)
+      const hop = { sequence: 1, parentHop: null, sourceSessionId: id, handoffPath, createdAt: new Date().toISOString(), transcriptPath: null }
+      await reserveContinuityHop(chain, hop)
+      if (scenario === 'created' || scenario === 'prompting') await persistContinuityHop(chain, { ...hop, targetSessionId: target })
+      if (scenario !== 'footer-only') {
+        const paths = admissionPaths(legacyDirectory, id)
+        await mkdir(paths.base, { recursive: true })
+        await writeFile(paths.state, JSON.stringify({
+          version: 1, sourceSessionId: id, operationId: id, status: 'preparing', stopped: true,
+          phase: scenario === 'prompting' ? 'prompting' : 'created', targetSessionId: target,
+          promptAccepted: false, promptRequestId: id, handoffPath, continuation: 'Resume the original handoff.',
+        }))
+      }
+      persistedSessions.add(target)
+      liveSessions.add(target)
+      const before = deliveries.length
+      if (scenario === 'pending' || scenario === 'footer-only') {
+        failSelect = true
+        await assert.rejects(tool.execute(args, call), /selection write failed/)
+        failSelect = false
+        assert.equal(deliveries.length, before)
+      }
+      if (scenario === 'prompting') choices.set(target, profileDefault)
+      const retry = await tool.execute(args, call)
+      assert.equal(retry.status, 'reused')
+      assert.equal(retry.newSessionId, target)
+      assert.equal(deliveries.length, before + 1, `missing continuation: ${scenario}`)
+      assert.deepEqual(deliveries.at(-1), scenario === 'prompting' ? profileDefault : sourceChoice, `wrong model: ${scenario}`)
+      if (scenario !== 'footer-only') assert.equal(promptedRequest.requestId, id)
+    }
+  } finally {
+    failPromptAfterAcceptance = false
+    delete ctx.sessionProjections.getProjections
+    delete ctx.agentPresets
+    delete ctx.llm
+    delete controller.selectModel
+    Object.assign(controller, { resolveAgent, prompt })
+  }
+}
 
 // Stop barrier spans pending startups/descendants: no create until it settles.
 let releaseDrain

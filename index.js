@@ -921,6 +921,50 @@ function workspaceFor(ctx, cwd, sessionId) {
   }
 }
 
+/** The header predates any preset selection made on the blank Session. */
+function handoffPreset(ctx, session) {
+  try {
+    return serviceOf(ctx, 'agentPresets')?.presetForSession?.(session) ?? session.header.agentPreset
+  } catch (error) {
+    ctx.logger?.warn?.(`session_handoff could not read the current preset: ${String(error)}`)
+    return session.header.agentPreset
+  }
+}
+
+/** Capture the next step's choice, including a user switch since the last request. */
+async function handoffModel(ctx, agent, signal) {
+  const current = agent.model?.current?.()
+    ?? ctx.sessionProjections.getProjections?.(agent.session, ['modelSelection'])?.values?.modelSelection?.next
+  if ((current === undefined || current === null) && !agent.model?.current) return undefined // Legacy Host without model selection.
+  const { provider, model, reasoningEffort } = current ?? {}
+  const validId = value => typeof value === 'string' && value.trim() !== ''
+  if (!validId(provider) || !validId(model) || (reasoningEffort !== undefined && !validId(reasoningEffort))) {
+    throw new Error('session_handoff could not determine the current Session model; refusing to use the profile default.')
+  }
+  const selection = { provider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+  // Validate before the irreversible tree cutoff, but don't pin adapter defaults.
+  try {
+    await serviceOf(ctx, 'llm')?.resolveCallConfig?.(selection, signal)
+  } catch (error) {
+    throw new Error(`session_handoff could not validate the current model: ${String(error)}. No continuation prompt was sent.`)
+  }
+  return selection
+}
+
+/** Only the Agent API is Session-local. sessionController.selectModel also saves the profile default. */
+async function selectHandoffModel(ctx, controller, sessionId, selection) {
+  const resolved = typeof controller.resolveAgent === 'function'
+    ? await controller.resolveAgent(sessionId)
+    : { agent: serviceOf(ctx, 'agents')?.get?.(sessionId) }
+  if (resolved?.error) throw resolved.error
+  const target = resolved?.agent
+  if (target?.id !== sessionId || typeof target.model?.select !== 'function') {
+    throw new Error('The new Session has no local model selection API')
+  }
+  // Even when the current default matches, record a durable choice before prompt admission.
+  await target.model.select(selection)
+}
+
 /** Inherit the visible source title, stripping only a prefix we recorded. */
 function handoffTitle(ctx, session, continuity, sequence) {
   let sourceTitle
@@ -1084,7 +1128,7 @@ function createTool(ctx, config, completed, inFlight, admission, pressureHandle)
         },
         agentPreset: {
           type: 'string',
-          description: 'Agent preset id for the fresh Session, chosen by the user in the handoff panel. Omit to inherit the current Session preset.',
+          description: 'Agent preset id for the fresh Session, chosen by the user in the handoff panel. Omit to inherit the current Session preset. The model and reasoning effort are inherited independently.',
         },
       },
       required: ['summary', 'nextPrompt'],
@@ -1218,7 +1262,6 @@ async function performHandoff(options) {
   if (continuity.chain.hops.length > 0) await saveContinuity(continuity)
   const historyWarnings = continuity.chain.historyWarnings ?? []
   for (const warning of historyWarnings) ctx.logger?.warn?.(`session_handoff: ${warning}`)
-  const operation = await admission.begin(directory, agent, forceNew)
   const previousHandoff = existingChainHandoff(continuity, session.id)
   const recordedId = previousHandoff !== undefined && typeof previousHandoff.newSessionId === 'string' && previousHandoff.newSessionId !== ''
     ? previousHandoff.newSessionId
@@ -1230,7 +1273,34 @@ async function performHandoff(options) {
       ctx.logger?.warn?.(`session_handoff: previous new Session ${recordedId} cannot be reused because ${previousTarget.reason}; creating a replacement`)
     }
   }
-  if (previousHandoff !== undefined && recordedId !== undefined && !forceNew && previousTarget?.durable === true) {
+  const reuseTarget = previousTarget?.durable === true
+  // Older receipts have no modelPending. Only a confirmed create, never a
+  // possibly delivered 'prompting' request, is safe to seed with a model.
+  const recoverCreate = reuseTarget && (continuity.recovered || (
+    oldAdmission?.targetSessionId === recordedId && oldAdmission.phase === 'created' && oldAdmission.promptAccepted !== true
+  ))
+  const selection = reuseTarget ? undefined : await handoffModel(ctx, agent, exec.signal)
+  const operation = await admission.begin(directory, agent, forceNew)
+  const preparePrompt = async (targetSessionId, continuation, choice) => {
+    if (choice || operation.modelPending) {
+      try {
+        if (!choice) throw new Error('The source Session model is unavailable')
+        await selectHandoffModel(ctx, sessionController, targetSessionId, choice)
+      } catch (error) {
+        throw new Error(`Could not inherit the model for Session ${targetSessionId}: ${String(error)}. No prompt was sent. Retry session_handoff without forceNew to reuse this Session. Handoff: ${operation.handoffPath}`)
+      }
+    }
+    // Clear before dispatch: a lost prompt response must not undo a later user switch.
+    await admission.save(directory, operation, { targetSessionId, continuation, phase: 'prompting', modelPending: false })
+  }
+  if (reuseTarget) {
+    if (recoverCreate) {
+      // Recovery consumes the chain's pending intent and begin() records the
+      // stop barrier. Retain the create receipt across validation/write errors.
+      await admission.save(directory, operation, {
+        targetSessionId: recordedId, handoffPath: previousHandoff.path, phase: 'created', promptAccepted: false,
+      })
+    }
     const recordedHop = continuity.chain.hops.find(hop => hop.sequence === previousHandoff.sequence)
     let titleWarning
     // An ordinary repeat must not undo a later user rename. Reapply only when
@@ -1244,12 +1314,13 @@ async function performHandoff(options) {
         await saveContinuity(continuity)
       }
     }
-    if (continuity.recovered || (operation.targetSessionId === recordedId && operation.promptAccepted !== true)) {
+    if (operation.targetSessionId === recordedId && operation.promptAccepted !== true) {
       const continuation = operation.continuation ?? buildContinuationPrompt({
         handoffPath: previousHandoff.path, summary, nextPrompt, config,
         continuity: { indexPath: continuity.indexPath, title: continuity.chain.title, sequence: recordedHop.sequence, historyWarnings },
       })
-      await admission.save(directory, operation, { targetSessionId: recordedId, continuation, phase: 'prompting' })
+      const choice = recoverCreate || operation.modelPending ? await handoffModel(ctx, agent, exec.signal) : undefined
+      await preparePrompt(recordedId, continuation, choice)
       await sessionController.prompt({ requestId: operation.promptRequestId, sessionId: recordedId, mode: 'queue', content: [{ type: 'text', text: continuation }] }, exec.signal)
     }
     await admission.save(directory, operation, { targetSessionId: recordedId, status: 'completed', phase: 'completed', promptAccepted: true })
@@ -1331,10 +1402,11 @@ async function performHandoff(options) {
   }
 
   const titlePlan = handoffTitle(ctx, session, continuity, sequence)
+  const preset = requestedPreset ?? handoffPreset(ctx, session)
 
   const archivePath = admission.paths(directory, session.id).archive
   const safeNormalized = { ...normalized, decisions: [...normalized.decisions, `Old subagent tree stop confirmed. Late child messages are archived by native message id at ${archivePath}; they are not forwarded automatically. The old live root cannot start or resume subagents.`] }
-  const markdown = buildHandoffMarkdown({ args: safeNormalized, session, cwd, now, config, state, transcript, preset: requestedPreset, subagents, continuity: continuityInfo })
+  const markdown = buildHandoffMarkdown({ args: safeNormalized, session, cwd, now, config, state, transcript, preset, subagents, continuity: continuityInfo })
   await writeFile(handoffPath, markdown, { encoding: 'utf8', flag: 'wx' })
   const continuation = buildContinuationPrompt({
     handoffPath,
@@ -1349,7 +1421,7 @@ async function performHandoff(options) {
   await admission.save(directory, operation, {
     ...(operation.targetSessionId ? { operationId: randomUUID(), promptRequestId: randomUUID() } : {}),
     status: 'preparing', phase: 'creating', handoffPath,
-    targetSessionId: undefined, continuation, promptAccepted: false,
+    targetSessionId: undefined, continuation, promptAccepted: false, modelPending: selection !== undefined,
   })
   const hop = {
     sequence, parentHop: continuity.parentHop, sourceSessionId: session.id,
@@ -1365,7 +1437,6 @@ async function performHandoff(options) {
   const workspaceRoot = workspaceDirectory(ctx, workspace)
   const normalizeDir = (value) => value.replace(/[\\/]+$/, '').toLowerCase()
   const sameDirectory = workspaceRoot !== undefined && normalizeDir(workspaceRoot) === normalizeDir(cwd)
-  const preset = requestedPreset ?? session.header.agentPreset
   const createFreshSession = async () => {
     const request = sameDirectory ? { workspaceId: workspace.id } : { cwd }
     if (preset !== undefined && !presetDropped) request.agentPreset = preset
@@ -1430,7 +1501,7 @@ async function performHandoff(options) {
     }
   }
 
-  await admission.save(directory, operation, { phase: 'prompting' })
+  await preparePrompt(created.sessionId, continuation, selection)
   try {
     await sessionController.prompt(
       {
@@ -1454,6 +1525,7 @@ async function performHandoff(options) {
     `- New Session: ${created.sessionId}`,
     ...(renamed.title ? [`- New Session title: ${renamed.title}`] : []),
     ...(renamed.warning ? [`- Title warning: ${renamed.warning}`] : []),
+    selection ? '- Model: inherited from the source Session' : '- Model warning: this Host exposes no source model selection; the new Session uses its default.',
     ...(presetDropped ? [`- Preset: ${preset} is not available in this profile, so the new Session uses the default preset`] : []),
     ...(attachNote ? [attachNote] : []),
     ...(recordedId !== undefined && previousTarget?.durable === false ? [`- Replaced: ${recordedId} (${previousTarget.reason})`] : []),

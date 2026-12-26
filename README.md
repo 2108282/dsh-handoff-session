@@ -14,6 +14,12 @@ DeepSeek Harness 的 Host + Client 插件：在长会话开始“降智”前，
 
 新会话不会看到旧对话，所以工具参数里的 `summary` 和 `nextPrompt` 必须是自包含的。
 
+## 0.9.14 更新
+
+- **交接沿用当前模型**：手动和自动交接都会在第一条续接消息前，沿用原会话选择的服务商、模型和显式推理强度。不改全局默认模型；没有手动选过推理强度时，仍由模型提供方决定。
+- **模式与模型分开继承**：“继承当前模式”优先使用会话实际选中的 Agent 预设，不再只看创建时的预设。指定其他模式也会保留模型。
+- 如果模型校验失败，交接会在停止旧任务前报错。若新会话已经创建但模型写入失败，不会向默认模型发送消息；在原会话重试即可复用新会话，不要指定 `forceNew`。已发送过续接消息的会话不会因重试而重置模型。
+
 ## 0.9.13 更新
 
 - **适配 DSH 0.4.0-alpha.1 工作区环境模型**：`workspaceFor()` 与新会话创建改为优先按 `workspace.sessionIds` 定位所属工作区，并通过 `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)` 解析主目录，同时保留 `workspace.path` 回退以继续兼容 `0.3.x`。
@@ -286,7 +292,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 0.9.9 的自动化回归入口为 `node selftest.mjs`、`node client-selftest.mjs`、`node admission-selftest.mjs` 和 `node continuity-selftest.mjs`。Host 自测覆盖异步投影就绪与注册失败；准入自测检查旧 parent 的执行边界、迟到消息归档及停止屏障；这些自测不能替代原生整树停止的真实会话验证。
 
-另提供 `node runtime-selftest.mjs`：设置 `DSH_INSTALL_DIR` 为待测 DSH 安装目录后，使用该安装的真实 Cordis、State Map、投影服务与版本兼容检查器，在隔离 Context 中检查事件回放、压力上下文、交接完成标记、卸载/重载和 17 个版本边界。已在 `0.3.0-alpha.1` 通过；不读取或修改用户 profile，不创建真实会话或发送模型请求。
+另提供 `node runtime-selftest.mjs`：设置 `DSH_INSTALL_DIR` 为待测 DSH 安装目录后，使用该安装的真实 Cordis、AgentModel、State Map、投影服务与版本兼容检查器，在隔离 Context 中检查模型继承、连续交接、事件回放、压力上下文、交接完成标记、卸载/重载和 20 个版本边界。已在 `0.4.0-alpha.2` 通过；不读取或修改用户 profile，不创建真实会话或发送模型请求。
 
 > 工具列表是按回合生成的：安装/启用插件后，当前这一回合不会立刻多出 `session_handoff`，下一回合（或新会话）才会出现。这是正常现象。
 
@@ -296,7 +302,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 - 同一个旧会话成功后再次调用会返回同一个新会话（进程内幂等）；进程重启后靠交接文档里的“来源会话 / 新会话”两行识别已有交接，返回 `reused`，不会重复建会话。
 - 如果记录的新会话已被删除，下一次 `session_handoff` 会通过会话列表的 `persisted` 标记（必要时回退到 `sessionPersistence.stat()` / `resolveAgent()`）判断它是否还能继续用；不能用时自动新建一个替换会话并写一份新交接文档，旧文档保留，后续读取按文件名取最新的一份。`forceNew: true` 可以跳过复用，强制新建。
 - 交接面板里可以选择“下个会话模式”（agent preset，本机默认提供 `standard` / `ptc` / `minimal` / `cordis`），默认继承当前会话模式。选择后发送的交接指令会带上 `agentPreset: "<id>"`，模型调用 `session_handoff` 时传入该参数，新会话就用这个模式启动；模式列表来自 Host 的 `agentPresets` 服务，读取失败或列表为空时面板不显示这一行，交接仍然可用。
-- 指定的 agent preset 不存在或已损坏时，创建新会话会失败；交接文档已经写好并保留，工具错误里带文档路径。
+- 创建时若预设失效并触发预设错误，会去掉指定预设重试一次；不影响模型继承。旧版宿主若没有任何会话模型读取接口，则沿用原有默认模型行为并在工具结果中告警。
 - 创建新会话或发送续接提示失败时，工具返回错误并保留交接文档路径，方便重试。
 - 转录写入失败不会阻塞交接：文档照常生成，工具结果的 `transcriptPath` 为 `null`，Host 日志里有 warning。
 - 子智能体最终快照在原生确认旧树停止后读取；超时或停止失败时不启动新任务。新会话拿到的是任务与进度摘要，不是旧子会话本身；它必须用 `subagent` 重新派出，旧子智能体的完整日志仍可从侧边栏进入。

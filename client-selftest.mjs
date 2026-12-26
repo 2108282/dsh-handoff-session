@@ -243,6 +243,7 @@ if (!expandedText.includes('dsh-handoff-pop')) throw new Error('expanded render 
 if (!expandedText.includes('dsh-handoff-metric')) throw new Error('expanded render missing metric rows')
 if (!expandedText.includes('dsh-handoff-actions')) throw new Error('expanded render missing actions')
 if (!expandedText.includes('dsh-handoff-mode-select')) throw new Error('expanded render missing mode picker')
+if (!expandedText.includes('切换模式也会沿用当前模型')) throw new Error('mode picker must explain model inheritance')
 
 // The chosen mode must reach the draft prompt as an explicit agentPreset id.
 function findPrimary(node) {

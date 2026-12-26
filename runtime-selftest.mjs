@@ -1,8 +1,9 @@
 /** Isolated integration against an installed DSH; never touches its profile. */
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { resolve } from 'node:path'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import * as handoff from './index.js'
 
@@ -13,6 +14,7 @@ const load = name => import(pathToFileURL(fromRuntime.resolve(name)).href)
 const { Context } = await load('@deepseek-ai/cordis')
 const { SessionDataService, ReadonlyArraySessionData } = await load('@deepseek-ai/dsh-session-data')
 const { SessionProjectionRegistry } = await load('@deepseek-ai/dsh-session-projection')
+const { AgentModel, modelSelectionProjectionDefinition: modelFold } = await load('@deepseek-ai/dsh-agent')
 const { evaluatePluginCompatibility, getDshRuntimeVersion } = await load('@deepseek-ai/dsh-app-boot')
 const manifest = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'))
 
@@ -28,6 +30,60 @@ for (const version of ['0.2.3-alpha.3', '0.3.0-alpha.0', '0.5.0-0', '0.5.0', '1.
   assert.ok(evaluatePluginCompatibility(manifest, {}, version), `reject ${version}`)
 }
 assert.equal(evaluatePluginCompatibility(manifest), undefined, 'accept the actual running installation')
+
+// Use the installed driver’s actual current()/select() and replay fold. The
+// fixtures stand in for persistence and prompt delivery; no model calls run.
+async function checkModelHandoff(ctx, tool) {
+  const cwd = await mkdtemp(join(tmpdir(), 'handoff-model-'))
+  const defaults = { provider: 'new-default', model: 'b', reasoningEffort: 'low' }
+  const expected = { provider: 'original', model: 'a' }
+  const prompts = []
+  const targets = new Map()
+  function makeAgent(id, events = []) {
+    const header = { id, cwd, version: 1, createdAt: 0, isSeeded: false }
+    const session = {
+      id, header, get seq() { return events.length },
+      snapshotEvents: () => events.slice(),
+      readonlyView: () => new ReadonlyArraySessionData({ header, inheritedEventCount: 0, events }, ctx.get('sessionData')),
+      append(type, data) { events.push({ type, data, seq: events.length, time: events.length }) },
+    }
+    const model = new AgentModel(() => events.reduce((state, event) => modelFold.apply(state, event), modelFold.init()), session, defaults)
+    return { id, session, model }
+  }
+  ctx.provide('subagents', { rootOf: agent => agent, async drainDescendants() {} })
+  ctx.provide('sessionController', {
+    async create() {
+      const sessionId = `model-target-${targets.size}`
+      targets.set(sessionId, makeAgent(sessionId))
+      return { sessionId }
+    },
+    async resolveAgent(id) { return { agent: targets.get(id) } },
+    async prompt({ sessionId }) { prompts.push(targets.get(sessionId).model.current()); return { accepted: true } },
+  })
+  const run = agent => tool.execute({ summary: 'Model handoff', nextPrompt: 'Continue.' }, {
+    agent, signal: new AbortController().signal, concludeTurn() {},
+  })
+  try {
+    const source = makeAgent('model-source')
+    source.session.append('request/header', { header: { config: { ...expected, reasoningEffort: 'medium' }, adapterDefaults: { reasoningEffort: true } } })
+    const first = await run(source)
+    assert.deepEqual(prompts, [expected], 'inherit the last request, not live Agent options or adapter defaults')
+    const events = targets.get(first.newSessionId).session.snapshotEvents()
+    assert.equal(events[0].type, 'model/selection')
+    defaults.model = 'c'
+    const resumed = makeAgent(first.newSessionId, events)
+    assert.deepEqual(resumed.model.current(), expected, 'the selection survives replay and a new default')
+    const pending = { ...expected, model: 'chosen', reasoningEffort: 'high' }
+    resumed.model.select(pending)
+    Object.assign(defaults, pending)
+    const second = await run(resumed)
+    assert.deepEqual(prompts[1], pending, 'prefer a pending user switch on the next hop')
+    defaults.model = 'changed-again'
+    assert.deepEqual(targets.get(second.newSessionId).model.current(), pending, 'pin even when the default happened to match')
+  } finally {
+    await rm(cwd, { recursive: true, force: true })
+  }
+}
 
 const ctx = new Context()
 const fibers = []
@@ -113,12 +169,13 @@ try {
     assert.match(lowText1, /level="low"/)
     assert.equal(lowText1, lowText5, 'low-level runtime prompt remains invariant across steps')
 
+    if (generation === 0) await checkModelHandoff(ctx, tools.get('session_handoff'))
     await plugin.dispose()
     assert.equal(projections.getProjections(session).values.sessionHandoffPressure, undefined)
     assert.equal(tools.size, 0)
     assert.equal(contexts.size, 0)
   }
-  console.log(`runtime selftest: ok (DSH ${getDshRuntimeVersion()}; 17 version boundaries; replay, pressure, completion, unload/reload)`)
+  console.log(`runtime selftest: ok (DSH ${getDshRuntimeVersion()}; 20 version boundaries; model handoff, replay, pressure, completion, unload/reload)`)
 } finally {
   for (const fiber of fibers.reverse()) await fiber.dispose()
 }
