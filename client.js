@@ -7,8 +7,8 @@
  * off. The primary action puts a handoff request into the composer and sends
  * it, so the model can decide the exact checkpoint itself.
  *
- * No host RPC: the projection is the read path, and InputActions is the write
- * path. That keeps this half usable from an ordinary bundle.
+ * Handoff uses the projection and InputActions. The optional threshold editor
+ * shares Plugin Manager's configForms controller, not a browser-local copy.
  */
 
 window.__ModuleLoader__.load({
@@ -16,6 +16,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
+    const ROW_ID = 'session-handoff'
 
     // DSH's Cordis context proxy throws on any service read that was not
     // declared in `inject`; optional chaining cannot catch that. `ctx.get`
@@ -54,14 +55,14 @@ window.__ModuleLoader__.load({
         turns: '轮数',
         steps: '步数',
         thresholdSettingsTitle: '自动交接阈值',
-        thresholdSettingsIntro: '在插件管理页保存这些阈值后，后续会话压力评估和提示会立即使用新值。上下文按百分比填写。',
+        thresholdSettingsIntro: '适用于所有会话。上下文按百分比填写。',
         thresholdTurns: '轮数阈值',
         thresholdSteps: '累计步数阈值',
         thresholdContext: '上下文占用阈值',
         thresholdWatch: '留意',
         thresholdSoft: '建议交接',
         thresholdUrgent: '紧急交接',
-        thresholdOrderHint: '每组需满足：留意 ≤ 建议交接 ≤ 紧急交接；低于前一档的值会按前一档生效。',
+        thresholdOrderHint: '每行需满足：留意 ≤ 建议交接 ≤ 紧急交接。',
         thresholdOrderError: '请按“留意 ≤ 建议交接 ≤ 紧急交接”调整这一组阈值。',
         thresholdValueError: '轮数和步数需为非负整数；上下文需为 0–100 的整数百分比。',
         thresholdSave: '保存阈值',
@@ -70,7 +71,15 @@ window.__ModuleLoader__.load({
         thresholdSaveFailed: '设置未能保存，请确认当前配置可写后重试。',
         thresholdReadOnly: '当前部署的插件配置为只读。',
         thresholdUnavailable: '当前无法读取此插件的配置。',
-        thresholdSettingsHint: '阈值可在插件管理页的「会话交接」配置中调整。',
+        thresholdSettings: '交接设置',
+        thresholdBack: '返回会话交接',
+        thresholdLoading: '正在读取阈值…',
+        thresholdReset: '恢复默认',
+        thresholdResetHint: '已填入默认值，保存后生效。',
+        thresholdConflict: '配置已在其他位置更改，请重新载入后再编辑。',
+        thresholdReload: '重新载入',
+        thresholdShortSoft: '建议',
+        thresholdShortUrgent: '紧急',
         mode: '下个会话模式',
         modeInherit: '继承当前模式',
         modeHint: '切换模式也会沿用当前模型。',
@@ -123,14 +132,14 @@ window.__ModuleLoader__.load({
         turns: 'Turns',
         steps: 'Steps',
         thresholdSettingsTitle: 'Automatic handoff thresholds',
-        thresholdSettingsIntro: 'After saving in Plugin Manager, later pressure checks and prompts use these values. Enter context thresholds as percentages.',
+        thresholdSettingsIntro: 'Applies to all sessions. Enter context as a percentage.',
         thresholdTurns: 'Turn thresholds',
         thresholdSteps: 'Cumulative step thresholds',
         thresholdContext: 'Context usage thresholds',
         thresholdWatch: 'Watch',
         thresholdSoft: 'Handoff recommended',
         thresholdUrgent: 'Urgent handoff',
-        thresholdOrderHint: 'Keep each group ordered: Watch ≤ Handoff recommended ≤ Urgent handoff. Values below the previous level take effect as the previous level.',
+        thresholdOrderHint: 'Each row: Watch ≤ Recommended ≤ Urgent.',
         thresholdOrderError: 'Keep this group ordered: Watch ≤ Handoff recommended ≤ Urgent handoff.',
         thresholdValueError: 'Turns and steps must be non-negative whole numbers; context must be an integer percentage from 0 to 100.',
         thresholdSave: 'Save thresholds',
@@ -139,7 +148,15 @@ window.__ModuleLoader__.load({
         thresholdSaveFailed: 'Settings were not saved. Check that this deployment allows configuration writes and try again.',
         thresholdReadOnly: 'Plugin configuration is read-only in this deployment.',
         thresholdUnavailable: 'Plugin configuration is not available.',
-        thresholdSettingsHint: 'Adjust these thresholds in Plugin Manager → Session Handoff.',
+        thresholdSettings: 'Handoff settings',
+        thresholdBack: 'Back to session handoff',
+        thresholdLoading: 'Loading thresholds…',
+        thresholdReset: 'Restore defaults',
+        thresholdResetHint: 'Defaults filled in. Save to apply.',
+        thresholdConflict: 'Settings changed elsewhere. Reload before editing.',
+        thresholdReload: 'Reload',
+        thresholdShortSoft: 'Suggest',
+        thresholdShortUrgent: 'Urgent',
         mode: 'Next session mode',
         modeInherit: 'Inherit current mode',
         modeHint: 'Changing modes keeps the current model.',
@@ -218,81 +235,137 @@ window.__ModuleLoader__.load({
         const values = []
         for (const field of group.fields) {
           const text = String(draft?.[field] ?? '').trim()
-          if (!/^\d+$/u.test(text)) return { error: 'thresholdValueError' }
+          if (!/^\d+$/u.test(text)) return { error: 'thresholdValueError', field }
           const value = Number(text)
-          if (!Number.isSafeInteger(value) || group.percent && value > 100) return { error: 'thresholdValueError' }
+          if (!Number.isSafeInteger(value) || group.percent && value > 100) return { error: 'thresholdValueError', field }
           values.push(value)
           parsed[field] = group.percent ? value / 100 : value
         }
-        if (values[0] > values[1] || values[1] > values[2]) return { error: 'thresholdOrderError' }
+        if (values[0] > values[1] || values[1] > values[2]) return { error: 'thresholdOrderError', group: group.id }
       }
       return { values: parsed }
     }
 
-    function ThresholdSettings({ form, t }) {
+    // The settings transport uses the patch row id, not the qualified Loader id.
+    // Subscribe only while this page is open. The provider owns the controller.
+    function PanelThresholdSettings({ getConfigForms, t, onSavingChange }) {
+      const [form, setForm] = React.useState(null)
+      React.useEffect(() => {
+        let active = true
+        let unsubscribe
+        const connect = async () => {
+          const forms = getConfigForms()
+          const source = forms?.get?.(ROW_ID)
+          if (!source) return setForm(undefined)
+          const publish = () => {
+            const state = source.getSnapshot()
+            if (active && state.status !== 'loading') {
+              setForm({ state, mutate: (ops, revision) => source.mutate(ops, revision) })
+            }
+          }
+          unsubscribe = source.subscribe(publish)
+          publish()
+          if (source.getSnapshot().status === 'loading') {
+            const mirror = forms.describe?.()
+            if (mirror) {
+              await mirror.ensure()
+              if (active && source.getSnapshot().status === 'loading') setForm(undefined)
+            }
+          }
+        }
+        connect().catch(() => { if (active) setForm(undefined) })
+        return () => {
+          active = false
+          unsubscribe?.()
+        }
+      }, [getConfigForms])
+      if (form === null) return h('p', { className: 'dsh-handoff-config-note', role: 'status' }, t('thresholdLoading'))
+      return h(ThresholdSettings, { form, t, compact: true, onSavingChange })
+    }
+
+    function ThresholdSettings({ form, t, compact = false, onSavingChange }) {
       const accepted = form?.state
-      const acceptedValues = accepted?.value ?? DEFAULT_THRESHOLDS
-      const [draft, setDraft] = React.useState(() => thresholdDraft(acceptedValues))
+      const [edit, setEdit] = React.useState(undefined)
       const [saving, setSaving] = React.useState(false)
       const [saveMessage, setSaveMessage] = React.useState(undefined)
-      React.useEffect(() => {
-        if (accepted?.status === 'ready') setDraft(thresholdDraft(accepted.value))
-      }, [accepted?.revision, accepted?.status])
 
       if (accepted?.status !== 'ready' || form === undefined) {
         return h('div', { className: 'dsh-handoff-config' },
-          h('style', null, styles),
+          !compact && h('style', null, styles),
           h('p', { role: 'status' }, t('thresholdUnavailable')))
       }
+      const current = thresholdDraft(accepted.value)
+      const draft = edit?.draft ?? current
       const parsed = parseThresholdDraft(draft)
-      const dirty = Object.keys(DEFAULT_THRESHOLDS).some((field) => draft[field] !== thresholdDraft(acceptedValues)[field])
-      const disabled = !accepted.writable || saving
+      const differs = (a, b) => Object.keys(DEFAULT_THRESHOLDS).some((field) => a[field] !== b[field])
+      const dirty = differs(draft, current)
+      const conflict = !saving && dirty && edit?.revision !== accepted.revision
+      const disabled = !accepted.writable || saving || conflict
+      const change = (next, reset = false) => {
+        if (disabled) return
+        const changed = differs(next, current)
+        setEdit(changed ? { draft: next, revision: accepted.revision } : undefined)
+        setSaveMessage(reset && changed ? 'thresholdResetHint' : undefined)
+      }
       const save = async () => {
         if (parsed.values === undefined || !dirty || disabled) return
         setSaving(true)
+        onSavingChange?.(true)
         setSaveMessage(undefined)
         try {
           const operations = Object.entries(parsed.values).map(([field, value]) => ({ op: 'set', path: [field], value }))
-          const saved = await form.mutate(operations, accepted.revision)
+          const saved = await form.mutate(operations, edit.revision)
+          if (saved) setEdit(undefined)
           setSaveMessage(saved ? 'thresholdSaved' : 'thresholdSaveFailed')
         } catch {
           setSaveMessage('thresholdSaveFailed')
         } finally {
           setSaving(false)
+          onSavingChange?.(false)
         }
       }
+
+      const fieldInput = (group, field, index) => h('input', {
+        type: compact ? 'text' : 'number',
+        inputMode: 'numeric',
+        min: 0,
+        max: group.percent ? 100 : Number.MAX_SAFE_INTEGER,
+        step: 1,
+        value: draft[field],
+        disabled,
+        'aria-label': `${t(group.label)} · ${t(THRESHOLD_LEVELS[index])}${group.percent ? ' (%)' : ''}`,
+        'aria-invalid': parsed.field === field || parsed.group === group.id || undefined,
+        onChange: (event) => change({ ...draft, [field]: event.target.value }),
+      })
+      const defaults = thresholdDraft(DEFAULT_THRESHOLDS)
 
       return h(
         'section',
         { className: 'dsh-handoff-config', 'aria-label': t('thresholdSettingsTitle') },
-        h('style', null, styles),
-        h('h2', { className: 'dsh-handoff-config-title' }, t('thresholdSettingsTitle')),
+        !compact && h('style', null, styles),
+        !compact && h('h2', { className: 'dsh-handoff-config-title' }, t('thresholdSettingsTitle')),
         h('p', { className: 'dsh-handoff-config-note' }, t('thresholdSettingsIntro')),
         !accepted.writable && h('p', { className: 'dsh-handoff-config-message', role: 'status' }, t('thresholdReadOnly')),
-        ...THRESHOLD_GROUPS.map((group) => h(
+        compact && h('table', { className: 'dsh-handoff-matrix', 'aria-label': t('thresholdSettingsTitle') },
+          h('thead', null, h('tr', null, h('td'),
+            ...['thresholdWatch', 'thresholdShortSoft', 'thresholdShortUrgent'].map(key =>
+              h('th', { scope: 'col', key }, t(key))))),
+          h('tbody', null, ...THRESHOLD_GROUPS.map(group => h('tr', { key: group.id },
+            h('th', { scope: 'row' }, t(group.id), group.percent && ' %'),
+            ...group.fields.map((field, index) => h('td', { key: field, className: 'dsh-handoff-cell' },
+              fieldInput(group, field, index))),
+          ))),
+        ),
+        ...(compact ? [] : THRESHOLD_GROUPS).map((group) => h(
           'fieldset',
           { className: 'dsh-handoff-config-group', key: group.id },
           h('legend', null, t(group.label)),
           h('div', { className: 'dsh-handoff-config-grid' }, ...group.fields.map((field, index) => {
-            const id = `dsh-handoff-${field}`
             return h(
               'label',
-              { className: 'dsh-handoff-config-field', htmlFor: id, key: field },
+              { className: 'dsh-handoff-config-field', key: field },
               h('span', null, t(THRESHOLD_LEVELS[index])),
-              h('input', {
-                id,
-                type: 'number',
-                min: 0,
-                max: group.percent ? 100 : Number.MAX_SAFE_INTEGER,
-                step: 1,
-                value: draft[field],
-                disabled,
-                'aria-invalid': parsed.error !== undefined || undefined,
-                onChange: (event) => {
-                  setSaveMessage(undefined)
-                  setDraft((current) => ({ ...current, [field]: event.target.value }))
-                },
-              }),
+              fieldInput(group, field, index),
               group.percent && h('span', { className: 'dsh-handoff-config-unit', 'aria-hidden': 'true' }, '%'),
             )
           })),
@@ -301,16 +374,25 @@ window.__ModuleLoader__.load({
           className: parsed.error === undefined ? 'dsh-handoff-config-note' : 'dsh-handoff-config-message',
           role: parsed.error === undefined ? undefined : 'alert',
         }, parsed.error === undefined ? t('thresholdOrderHint') : t(parsed.error)),
-        saveMessage && h('p', {
-          className: saveMessage === 'thresholdSaved' ? 'dsh-handoff-config-note' : 'dsh-handoff-config-message',
-          role: saveMessage === 'thresholdSaved' ? 'status' : 'alert',
+        conflict && h('p', { className: 'dsh-handoff-config-message', role: 'alert' }, t('thresholdConflict')),
+        !conflict && saveMessage && h('p', {
+          className: saveMessage === 'thresholdSaveFailed' ? 'dsh-handoff-config-message' : 'dsh-handoff-config-note',
+          role: saveMessage === 'thresholdSaveFailed' ? 'alert' : 'status',
         }, t(saveMessage)),
-        h('button', {
-          type: 'button',
-          className: 'dsh-handoff-config-save',
-          disabled: disabled || !dirty || parsed.error !== undefined,
-          onClick: save,
-        }, saving ? t('thresholdSaving') : t('thresholdSave')),
+        h('div', { className: 'dsh-handoff-config-actions' },
+          h('button', {
+            type: 'button',
+            className: 'dsh-handoff-button dsh-handoff-button-secondary',
+            disabled: !conflict && (disabled || !differs(draft, defaults)),
+            onClick: conflict ? () => { setEdit(undefined); setSaveMessage(undefined) } : () => change(defaults, true),
+          }, t(conflict ? 'thresholdReload' : 'thresholdReset')),
+          h('button', {
+            type: 'button',
+            className: 'dsh-handoff-config-save',
+            disabled: disabled || !dirty || parsed.error !== undefined,
+            onClick: save,
+          }, saving ? t('thresholdSaving') : t('thresholdSave')),
+        ),
       )
     }
 
@@ -476,32 +558,56 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function SettingsIcon({ back }) {
+      return h('svg', {
+        width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none',
+        stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round',
+        'aria-hidden': 'true', focusable: 'false',
+      }, back ? h('path', { d: 'M15 5l-7 7 7 7' }) : h('path', {
+        d: 'M10.35 2h3.3l.5 2.32 1.76.73 2-1.3 2.34 2.34-1.3 2 .73 1.76 2.32.5v3.3l-2.32.5-.73 1.76 1.3 2-2.34 2.34-2-1.3-1.76.73-.5 2.32h-3.3l-.5-2.32-1.76-.73-2 1.3-2.34-2.34 1.3-2-.73-1.76L2 13.65v-3.3l2.32-.5.73-1.76-1.3-2 2.34-2.34 2 1.3 1.76-.73Z M15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0',
+      }))
+    }
+
     function HandoffStrip(props) {
-      const { useProjection, inputActions, sessionId, t, getUiWorkspace, getSessions } = props
+      const { useProjection, inputActions, sessionId, t, getUiWorkspace, getSessions, getConfigForms } = props
       const view = useProjection(PROJECTION_KEY)
-      const [open, setOpen] = React.useState(false)
+      const [panel, setPanel] = React.useState(null)
+      const open = Boolean(panel)
+      const savingThresholds = panel === 'saving'
+      const settingsOpen = panel === 'settings' || savingThresholds
       const [sent, setSent] = React.useState(false)
       const [preset, setPreset] = React.useState('')
       const [editing, setEditing] = React.useState(false)
       const [draftPrompt, setDraftPrompt] = React.useState('')
       const [customPrompt, setCustomPrompt] = React.useState(readStoredPrompt())
       const rootRef = React.useRef(null)
+      const barRef = React.useRef(null)
+      const navRef = React.useRef(null)
       const observedHandoff = React.useRef({ sessionId, active: false })
+      const closePanel = React.useCallback(() => {
+        setPanel(null)
+        barRef.current?.focus({ preventScroll: true })
+      }, [])
 
       React.useEffect(() => {
-        if (!open) return undefined
+        // Keep the editor mounted until the shared write reports its outcome.
+        if (!open || savingThresholds) return undefined
         const onKey = (event) => {
           if (event.key !== 'Escape') return
+          if (settingsOpen) {
+            setPanel('overview')
+            return
+          }
           // Escape inside the prompt editor cancels the edit only; the panel
           // stays open so a half-typed wording is not lost by accident.
           if (editing === true) {
             setEditing(false)
             return
           }
-          setOpen(false)
+          closePanel()
         }
         const onDown = (event) => {
-          if (rootRef.current !== null && !rootRef.current.contains(event.target)) setOpen(false)
+          if (rootRef.current !== null && !rootRef.current.contains(event.target)) setPanel(null)
         }
         document.addEventListener('keydown', onKey)
         document.addEventListener('mousedown', onDown)
@@ -509,7 +615,7 @@ window.__ModuleLoader__.load({
           document.removeEventListener('keydown', onKey)
           document.removeEventListener('mousedown', onDown)
         }
-      }, [editing, open])
+      }, [closePanel, editing, open, settingsOpen, savingThresholds])
 
       React.useEffect(() => {
         if (observedHandoff.current.sessionId !== sessionId) {
@@ -533,6 +639,10 @@ window.__ModuleLoader__.load({
         const timer = setTimeout(() => setSent(false), 8000)
         return () => clearTimeout(timer)
       }, [sent, view?.handoffPending, view?.handoffSucceeded])
+
+      React.useEffect(() => {
+        if (open && !settingsOpen) navRef.current?.focus({ preventScroll: true })
+      }, [open, settingsOpen])
 
       const level = view?.level ?? 'low'
       const ratio = Number(view?.ratio) || 0
@@ -610,7 +720,7 @@ window.__ModuleLoader__.load({
         inputActions.setDraft(prompt)
         inputActions.submit()
         setSent(true)
-        setOpen(false)
+        setPanel(null)
       }, [activePrompt, inputActions, level, preset, presets, ratio, step, succeeded, t, turn])
 
       const openNewSession = React.useCallback(() => {
@@ -652,7 +762,7 @@ window.__ModuleLoader__.load({
             {
               className: 'dsh-handoff-pop',
               role: 'dialog',
-              'aria-label': t('aria'),
+              'aria-label': t(settingsOpen ? 'thresholdSettings' : 'aria'),
               style: { '--handoff-accent': accent },
             },
             h(
@@ -661,20 +771,42 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { className: 'dsh-handoff-pop-title' },
-                h('strong', null, t('title')),
-                h('span', null, t('subtitle')),
+                h('strong', null, t(settingsOpen ? 'thresholdSettings' : 'title')),
+                h('span', null, t(settingsOpen ? 'thresholdSettingsTitle' : 'subtitle')),
               ),
+              h('button', {
+                type: 'button',
+                className: 'dsh-handoff-icon-button dsh-handoff-nav',
+                ref: navRef,
+                disabled: savingThresholds,
+                'data-back': settingsOpen,
+                'aria-label': t(settingsOpen ? 'thresholdBack' : 'thresholdSettings'),
+                title: t(settingsOpen ? 'thresholdBack' : 'thresholdSettings'),
+                onClick: () => setPanel(settingsOpen ? 'overview' : 'settings'),
+              }, h(SettingsIcon, { back: settingsOpen })),
               h(
                 'button',
                 {
                   type: 'button',
                   className: 'dsh-handoff-icon-button',
                   'aria-label': t('close'),
-                  onClick: () => setOpen(false),
+                  disabled: savingThresholds,
+                  onClick: closePanel,
                 },
                 '×',
               ),
             ),
+            settingsOpen ? h(PanelThresholdSettings, {
+              getConfigForms, t,
+              onSavingChange: busy => setPanel(busy ? 'saving' : 'settings'),
+            }) : overview(),
+          ),
+        stripButton(),
+      )
+
+      function overview() {
+        return h(
+            React.Fragment, null,
             h(
               'div',
               { className: 'dsh-handoff-status', style: { background: `color-mix(in srgb, ${accent} 9%, transparent)`, borderColor: `color-mix(in srgb, ${accent} 22%, transparent)` } },
@@ -693,7 +825,6 @@ window.__ModuleLoader__.load({
                 h(MetricBar, { key: metric.id, id: metric.id, metric, view, t }),
               ),
             ),
-            h('p', { className: 'dsh-handoff-note' }, t('thresholdSettingsHint')),
             presets.length > 0 &&
               h(
                 'div',
@@ -786,7 +917,7 @@ window.__ModuleLoader__.load({
                 {
                   type: 'button',
                   className: 'dsh-handoff-button dsh-handoff-button-secondary',
-                  onClick: () => setOpen(false),
+                  onClick: closePanel,
                 },
                 t('later'),
               ),
@@ -804,12 +935,17 @@ window.__ModuleLoader__.load({
               ),
             ),
             h('p', { className: 'dsh-handoff-note' }, t('note')),
-          ),
-        h(
+        )
+      }
+
+      function stripButton() {
+        return h(
           'button',
           {
             type: 'button',
             className: 'dsh-handoff-bar',
+            ref: barRef,
+            disabled: savingThresholds,
             'data-level': succeeded ? 'done' : pending ? 'pending' : level,
             'aria-expanded': open ? 'true' : 'false',
             'aria-label': canOpen
@@ -819,7 +955,7 @@ window.__ModuleLoader__.load({
               ? `${t('openNew')} · ${view.newSessionId}`
               : `${levelLabel(t, level)} · ${t('context')} ${pct(ratio)} · ${t('turns')} ${turn} · ${t('steps')} ${step}`,
             style: { color: accent },
-            onClick: canOpen ? openNewSession : () => setOpen((value) => !value),
+            onClick: canOpen ? openNewSession : () => setPanel(open ? null : 'overview'),
           },
           h('span', {
             className: 'dsh-handoff-pip',
@@ -828,8 +964,8 @@ window.__ModuleLoader__.load({
             style: { background: pipColor },
           }),
           h('span', { className: 'dsh-handoff-title' }, canOpen ? t('openNew') : t('title')),
-        ),
-      )
+        )
+      }
     }
 
     const styles = `      .dsh-handoff-root {
@@ -895,13 +1031,16 @@ window.__ModuleLoader__.load({
       .dsh-handoff-pip-muted { background: var(--dsw-alias-label-tertiary, rgba(0,0,0,.28)); }
       .dsh-handoff-pop {
         position: absolute;
+        box-sizing: border-box;
         right: 0;
         bottom: calc(100% + 6px);
         left: auto;
         width: min(360px, calc(100vw - 24px));
         z-index: 40;
         max-height: min(62vh, 560px);
+        max-height: min(62dvh, 560px);
         overflow: auto;
+        overscroll-behavior: contain;
         padding: 14px;
         border: 1px solid var(--dsw-alias-border-l2, rgba(0,0,0,.12));
         border-radius: 12px;
@@ -910,20 +1049,23 @@ window.__ModuleLoader__.load({
       }
       .dsh-handoff-pop-head {
         display: flex;
-        align-items: flex-start;
-        justify-content: space-between;
-        gap: 12px;
+        align-items: center;
+        gap: 4px;
         margin-bottom: 10px;
       }
-      .dsh-handoff-pop-title { display: flex; flex-direction: column; gap: 2px; }
+      .dsh-handoff-pop-title { flex: 1; display: flex; flex-direction: column; gap: 2px; }
+      .dsh-handoff-nav[data-back="true"] { order: -1; }
       .dsh-handoff-pop-title strong { font-size: 13px; }
       .dsh-handoff-pop-title span {
         color: var(--dsw-alias-label-secondary, rgba(0,0,0,.55));
         font-size: 11px;
       }
       .dsh-handoff-icon-button {
-        width: 24px;
-        height: 24px;
+        display: inline-grid;
+        place-items: center;
+        width: 32px;
+        height: 32px;
+        padding: 0;
         border: 0;
         border-radius: 6px;
         background: transparent;
@@ -932,7 +1074,8 @@ window.__ModuleLoader__.load({
         line-height: 1;
         cursor: pointer;
       }
-      .dsh-handoff-icon-button:hover { background: var(--dsw-alias-bg-layer-2, rgba(0,0,0,.05)); }
+      .dsh-handoff-icon-button:disabled { opacity: .5; cursor: default; }
+      .dsh-handoff-icon-button:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
       .dsh-handoff-status {
         display: flex;
         align-items: flex-start;
@@ -1128,9 +1271,23 @@ window.__ModuleLoader__.load({
         border-radius: 10px;
       }
       .dsh-handoff-config-group legend { padding: 0 4px; font-size: 13px; font-weight: 600; }
+      .dsh-handoff-matrix {
+        table-layout: fixed;
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+        font-variant-numeric: tabular-nums;
+      }
+      .dsh-handoff-matrix th { font-weight: 500; overflow-wrap: anywhere; text-align: center; }
+      .dsh-handoff-matrix th[scope="row"] { text-align: start; }
+      .dsh-handoff-matrix :is(td, th) { padding: 3px; }
+      .dsh-handoff-cell input { text-align: center; }
+      .dsh-handoff-config-actions { display: flex; align-items: stretch; flex-wrap: wrap; gap: 8px; }
+      .dsh-handoff-pop .dsh-handoff-config-actions { justify-content: space-between; }
       .dsh-handoff-config-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
       .dsh-handoff-config-field { display: flex; flex-direction: column; gap: 5px; min-width: 0; color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65)); font-size: 11px; }
-      .dsh-handoff-config-field input {
+      .dsh-handoff-config-field input,
+      .dsh-handoff-cell input {
         box-sizing: border-box;
         width: 100%;
         min-height: 32px;
@@ -1142,8 +1299,11 @@ window.__ModuleLoader__.load({
         font: inherit;
         font-size: 13px;
       }
-      .dsh-handoff-config-field input:focus-visible { outline: 2px solid var(--dsw-static-blue-500, #2563eb); outline-offset: 1px; }
-      .dsh-handoff-config-field input:disabled { opacity: .6; }
+      .dsh-handoff-config :is(input, button):focus-visible,
+      .dsh-handoff-icon-button:focus-visible { outline: 2px solid var(--dsw-alias-label-primary); outline-offset: 1px; }
+      .dsh-handoff-config input[aria-invalid="true"] { border-color: var(--dsw-alias-state-error-primary); }
+      .dsh-handoff-config input:disabled { opacity: .6; }
+      .dsh-handoff-matrix input { min-width: 0; padding-inline: 2px; }
       .dsh-handoff-config-unit { margin-top: -29px; margin-inline-start: auto; padding-inline-end: 8px; pointer-events: none; }
       .dsh-handoff-config-save {
         align-self: flex-start;
@@ -1151,13 +1311,18 @@ window.__ModuleLoader__.load({
         padding: 0 14px;
         border: 0;
         border-radius: 8px;
-        background: var(--dsw-static-blue-500, #2563eb);
-        color: #fff;
+        background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-label-primary));
+        color: var(--dsw-alias-label-primary-foreground);
         font: inherit;
         font-size: 12px;
         cursor: pointer;
       }
       .dsh-handoff-config-save:disabled { opacity: .5; cursor: default; }
+      @media (pointer: coarse) {
+        .dsh-handoff-icon-button { width: 44px; height: 44px; }
+        .dsh-handoff-config input { min-height: 44px; font-size: 16px; }
+        .dsh-handoff-config-actions button { min-height: 44px; }
+      }
       @media (max-width: 520px) {
         .dsh-handoff-config-grid { grid-template-columns: 1fr; }
       }
@@ -1172,6 +1337,7 @@ window.__ModuleLoader__.load({
         const locale = serviceOf(ctx, 'locale')
         const getUiWorkspace = () => serviceOf(ctx, 'uiWorkspace')
         const getSessions = () => serviceOf(ctx, 'sessions')
+        const getConfigForms = () => serviceOf(ctx, 'configForms')
         const translate = locale?.bind?.('session-handoff')
         const t = (key) => {
           if (typeof translate === 'function') {
@@ -1209,7 +1375,7 @@ window.__ModuleLoader__.load({
             ctx.slots.register(
               {
                 name: 'conversation.composer.dock',
-                id: 'session-handoff',
+                id: ROW_ID,
                 order: 2,
               },
               (props) =>
@@ -1218,6 +1384,7 @@ window.__ModuleLoader__.load({
                   t,
                   getUiWorkspace,
                   getSessions,
+                  getConfigForms,
                 }),
             ),
           )
@@ -1230,7 +1397,7 @@ window.__ModuleLoader__.load({
             ctx.slots.register(
               {
                 name: 'plugins.row.config',
-                key: 'dsh-handoff-session#session-handoff',
+                key: `dsh-handoff-session#${ROW_ID}`,
                 locale: 'session-handoff',
               },
               (props) => props.view === 'summary'

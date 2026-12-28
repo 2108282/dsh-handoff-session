@@ -7,6 +7,7 @@
  * logic test rather than a pixel test.
  */
 
+import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
@@ -16,6 +17,7 @@ const source = readFileSync(join(here, 'client.js'), 'utf8')
 
 let loaded
 const stateQueue = []
+const stateWrites = []
 const store = new Map()
 const effectQueue = []
 globalThis.localStorage = {
@@ -44,7 +46,8 @@ const React = {
   },
   useState(initial) {
     const forced = stateQueue.shift()
-    return [forced === undefined ? (typeof initial === 'function' ? initial() : initial) : forced, () => {}]
+    const value = forced === undefined && typeof initial === 'function' ? initial() : initial
+    return [forced === undefined ? value : forced, next => { stateWrites.push(next) }]
   },
   useEffect(effect) {
     effectQueue.push(effect)
@@ -234,9 +237,9 @@ if (collapsedBar.props.style.color.includes('label-secondary')) {
   throw new Error('label must not fall back to the neutral secondary colour')
 }
 
-// Expanded popover (force every useState call: open=true, sent=false, preset=ptc).
+// Expanded popover (overview page, sent=false, preset=ptc).
 let draft
-stateQueue.push(true, false, 'ptc')
+stateQueue.push('overview', false, 'ptc')
 const expanded = render({ inputActions: { setDraft: (value) => { draft = value }, submit() {} } })
 const expandedText = JSON.stringify(expanded)
 if (!expandedText.includes('dsh-handoff-pop')) throw new Error('expanded render missing popover')
@@ -289,7 +292,7 @@ for (const locale of ['zh', 'en']) {
   }
   language = locale
   let builtinDraft
-  stateQueue.push(true, false, '')
+  stateQueue.push('overview', false, '')
   const builtinExpanded = render({ inputActions: { setDraft: (value) => { builtinDraft = value }, submit() {} } })
   findPrimary(builtinExpanded).props.onClick()
   assertChainInstruction(builtinDraft, locale)
@@ -307,7 +310,7 @@ const PROMPT_KEY = 'dsh-handoff-session.handoffPrompt'
 const savedCustomPrompt = '自定义：等级 {level}，上下文 {pct}，第 {turn} 轮第 {step} 步'
 store.set(PROMPT_KEY, savedCustomPrompt)
 let customDraft
-stateQueue.push(true, false, '')
+stateQueue.push('overview', false, '')
 const customExpanded = render({
   useProjection: () => ({ ...view, handoffPrompt: 'Host wording must not override this device' }),
   inputActions: { setDraft: (value) => { customDraft = value }, submit() {} },
@@ -325,7 +328,7 @@ store.delete(PROMPT_KEY)
 // Without a saved edit the Host config wording is used, still with placeholders.
 let configDraft
 const configuredView = { ...view, handoffPrompt: 'CFG {pct} / {turn}' }
-stateQueue.push(true, false, '')
+stateQueue.push('overview', false, '')
 const configExpanded = render({
   useProjection: () => configuredView,
   inputActions: { setDraft: (value) => { configDraft = value }, submit() {} },
@@ -338,7 +341,7 @@ assertChainInstruction(configDraft, 'zh')
 if (configuredView.handoffPrompt !== 'CFG {pct} / {turn}' || store.has(PROMPT_KEY)) throw new Error('sending must not change Host wording or create a local override')
 
 const oldInstructions = '交接。session_handoff 会自动建立或沿用交接链，无需为此传入 multiSessionTask。请在 nextPrompt 中要求新会话先读本轮交接文档，缺细节时再通过链索引按 Session 关系按需检索历史。'
-stateQueue.push(true, false, '')
+stateQueue.push('overview', false, '')
 const oldExpanded = render({
   useProjection: () => ({ ...view, handoffPrompt: oldInstructions }),
   inputActions: { setDraft: (value) => { configDraft = value }, submit() {} },
@@ -351,7 +354,7 @@ language = 'en'
 for (const source of ['custom', 'config']) {
   const override = 'Keep this override {pct}.'
   if (source === 'custom') store.set(PROMPT_KEY, override)
-  stateQueue.push(true, false, '')
+  stateQueue.push('overview', false, '')
   let englishDraft
   const englishExpanded = render({
     useProjection: () => ({ ...view, handoffPrompt: source === 'config' ? override : '' }),
@@ -370,7 +373,7 @@ const englishChainPrompt = translations.get('session-handoff:en').handoffChainPr
 for (const source of ['custom', 'config']) {
   const existingPrompt = `Preserve my instructions.\n\n${englishChainPrompt}`
   if (source === 'custom') store.set(PROMPT_KEY, existingPrompt)
-  stateQueue.push(true, false, '')
+  stateQueue.push('overview', false, '')
   let existingDraft
   const existingExpanded = render({
     useProjection: () => ({ ...view, handoffPrompt: source === 'config' ? existingPrompt : '' }),
@@ -502,7 +505,7 @@ for (const source of ['custom', 'config']) {
 }
 
 // The editor renders a textarea, and Save writes the wording to this device.
-stateQueue.push(true, false, '', true, '保存我 {level}')
+stateQueue.push('overview', false, '', true, '保存我 {level}')
 const editingRender = render({})
 const editingText = JSON.stringify(editingRender)
 if (!editingText.includes('dsh-handoff-prompt-input')) throw new Error('prompt editor missing textarea')
@@ -546,7 +549,8 @@ function findByText(node, text) {
     turnsSoft: '22',
     contextSoft: '65',
   }
-  stateQueue.push(customDraft, false, false)
+  const edited = (draft) => ({ draft, revision: accepted.revision })
+  stateQueue.push(edited(customDraft), false, false)
   effectQueue.length = 0
   const settings = configRegistration.component({ view: 'page', form })
   if (!settings.props.children.some((node) => node?.type === 'style')) throw new Error('threshold settings must carry styles independently of the conversation dock')
@@ -558,7 +562,7 @@ function findByText(node, text) {
     throw new Error('context percentage must convert back to the 0..1 ratio')
   }
 
-  stateQueue.push({ ...customDraft, turnsWatch: '25', turnsSoft: '22' }, false, false)
+  stateQueue.push(edited({ ...customDraft, turnsWatch: '25', turnsSoft: '22' }), false, false)
   const invalidSettings = configRegistration.component({ view: 'page', form })
   const invalidSave = findByText(invalidSettings, '保存阈值')
   if (invalidSave === undefined || invalidSave.props.disabled !== true) throw new Error('out-of-order thresholds must block save')
@@ -569,9 +573,109 @@ function findByText(node, text) {
   if (findByText(unchangedSettings, '保存阈值')?.props.disabled !== true) throw new Error('unchanged threshold settings must not be saved')
   const readOnlySettings = configRegistration.component({ view: 'page', form: { ...form, state: { ...accepted, writable: false } } })
   if (findByText(readOnlySettings, '保存阈值')?.props.disabled !== true) throw new Error('read-only configuration must disable Save')
-  stateQueue.push({ ...customDraft, contextUrgent: '101' }, false, undefined)
+  stateQueue.push(edited({ ...customDraft, contextUrgent: '101' }), false, undefined)
   const invalidPercentage = configRegistration.component({ view: 'page', form })
   if (findByText(invalidPercentage, '保存阈值')?.props.disabled !== true) throw new Error('context over 100% must block save')
+
+  // The gear must connect to the same row as Plugin Manager, only on demand.
+  const findControl = (node, label) => {
+    if (!node?.props) return undefined
+    if (node.props['aria-label'] === label) return node
+    for (const child of [node.props.children].flat()) {
+      const found = findControl(child, label)
+      if (found) return found
+    }
+  }
+  const gear = findControl(expanded, '交接设置')
+  assert.equal(gear.props.children.type, 'svg')
+  effectQueue.length = 0
+  stateQueue.push('overview')
+  const keyboardPanel = render({})
+  let focused
+  findControl(keyboardPanel, '交接设置').props.ref.current = { focus() { focused = 'gear' } }
+  findBar(keyboardPanel).props.ref.current = { focus() { focused = 'bar' } }
+  effectQueue.at(-1)()
+  assert.equal(focused, 'gear')
+  findControl(keyboardPanel, '关闭').props.onClick()
+  assert.equal(focused, 'bar')
+  gear.props.onClick()
+  assert.equal(stateWrites.pop(), 'settings')
+  let listener
+  let row
+  let snapshot = { ...accepted, value: { ...accepted.value, stepsSoft: 555 } }
+  let writes = 0
+  const source = {
+    getSnapshot() { return snapshot },
+    subscribe(cb) { listener = cb; return () => { listener = undefined } },
+    async mutate(ops, revision) {
+      assert.equal(this, source)
+      writes++
+      return form.mutate(ops, revision)
+    },
+  }
+  ctx.configForms = { get(id) { row = id; return source } }
+  function panel(controller, edit, busy = false) {
+    effectQueue.length = 0
+    stateQueue.push(busy ? 'saving' : 'settings', false, 'ptc', true, 'unfinished prompt', '', controller)
+    if (controller) stateQueue.push(edit, busy)
+    return render({ inputActions: { submit() { assert.fail('settings must not send a handoff') } } })
+  }
+  const loading = panel()
+  assert.ok(findByText(loading, '正在读取阈值…'))
+  assert.equal(row, undefined)
+  const disconnect = effectQueue.at(-1)()
+  assert.equal(row, 'session-handoff')
+  const liveForm = stateWrites.pop()
+  const grid = panel(liveForm)
+  assert.equal(findPrimary(grid), undefined)
+  assert.equal(findByText(grid, '保存阈值').props.disabled, true)
+  const matrix = findControl(grid, '自动交接阈值').props.children.find(child => child?.type === 'table')
+  assert.equal(matrix.props.children[1].props.children.length, 3)
+  assert.equal((JSON.stringify(matrix).match(/"inputMode":"numeric"/g) ?? []).length, 9)
+  const steps = findControl(grid, '累计步数阈值 · 建议交接')
+  assert.equal(steps.props.value, '555')
+  steps.props.onChange({ target: { value: '600' } })
+  const changed = stateWrites.at(-2)
+  assert.equal(changed.draft.stepsSoft, '600')
+  const pendingSave = panel(liveForm, changed, true)
+  assert.ok(findByText(pendingSave, '保存中…'))
+  assert.equal(findControl(pendingSave, '返回会话交接').props.disabled, true)
+  assert.equal(findControl(pendingSave, '关闭').props.disabled, true)
+  assert.equal(findBar(pendingSave).props.disabled, true)
+  assert.equal(effectQueue[0](), undefined, 'no outside click or Escape dismissal while saving')
+  findByText(grid, '恢复默认').props.onClick()
+  const reset = stateWrites.at(-2)
+  assert.equal(reset.draft.stepsSoft, '500')
+  assert.equal(writes, 0, 'reset only stages changes')
+  stateWrites.length = 0
+  await findByText(panel(liveForm, reset), '保存阈值').props.onClick()
+  assert.equal(writes, 1)
+  assert.equal(savedRevision, 7)
+  assert.deepEqual(Object.fromEntries(savedOps.map(op => [op.path[0], op.value])), accepted.value)
+  assert.deepEqual(stateWrites.filter(value => typeof value === 'string'), ['saving', 'thresholdSaved', 'settings'])
+  snapshot = { ...accepted, revision: 8 }
+  listener()
+  const fresh = stateWrites.pop()
+  const conflict = panel(fresh, changed)
+  assert.ok(findByText(conflict, '重新载入'))
+  await findByText(conflict, '保存阈值').props.onClick()
+  assert.equal(writes, 1, 'an edit based on revision 7 cannot overwrite revision 8')
+  for (const mutate of [async () => false, async () => { throw new Error('offline') }]) {
+    stateWrites.length = 0
+    const rejected = panel({ ...liveForm, mutate }, changed)
+    await findByText(rejected, '保存阈值').props.onClick()
+    assert.deepEqual(stateWrites.filter(value => typeof value === 'string'), ['saving', 'thresholdSaveFailed', 'settings'])
+  }
+  findControl(grid, '返回会话交接').props.onClick()
+  assert.equal(stateWrites.pop(), 'overview')
+  disconnect()
+  assert.equal(listener, undefined)
+  delete ctx.configForms
+  panel()
+  const disposeMissing = effectQueue.at(-1)()
+  assert.equal(stateWrites.pop(), undefined)
+  disposeMissing()
+  assert.ok(findByText(panel({ state: { status: 'unavailable' } }), '当前无法读取此插件的配置。'))
   effectQueue.length = 0
 }
 
