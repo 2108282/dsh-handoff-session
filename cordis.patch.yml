@@ -4,12 +4,15 @@
       config:
         # Pressure is reassessed on every request. Turn/step thresholds are
         # absolute session counters; context thresholds are ratios (0..1).
+        turnsEnabled: true
         turnsWatch: 10
         turnsSoft: 20
         turnsUrgent: 30
+        stepsEnabled: true
         stepsWatch: 250
         stepsSoft: 500
         stepsUrgent: 900
+        contextEnabled: true
         contextWatch: 0.40
         contextSoft: 0.60
         contextUrgent: 0.85

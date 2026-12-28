@@ -28,12 +28,15 @@ const TOOL_NAME = 'session_handoff'
 const HANDOFF_PROMPT_MAX = 4000
 
 const DEFAULTS = Object.freeze({
+  turnsEnabled: true,
   turnsWatch: 10,
   turnsSoft: 20,
   turnsUrgent: 30,
+  stepsEnabled: true,
   stepsWatch: 250,
   stepsSoft: 500,
   stepsUrgent: 900,
+  contextEnabled: true,
   contextWatch: 0.4,
   contextSoft: 0.6,
   contextUrgent: 0.85,
@@ -70,14 +73,22 @@ const ratioField = (value, description) => Schema.number()
   .description(description)
   .volatile()
 
+const enabledField = (value, description) => Schema.boolean()
+  .default(value)
+  .description(description)
+  .volatile()
+
 /** The three pressure thresholds for each metric are editable in DSH Settings. */
 export const Config = Schema.object({
+  turnsEnabled: enabledField(DEFAULTS.turnsEnabled, 'Whether turn-count thresholds participate in automatic pressure checks.'),
   turnsWatch: countField(DEFAULTS.turnsWatch, 'Turn count at which the session first shows a watch status.').volatile(),
   turnsSoft: countField(DEFAULTS.turnsSoft, 'Turn count at which handoff is recommended; keep this at or above turnsWatch.').volatile(),
   turnsUrgent: countField(DEFAULTS.turnsUrgent, 'Turn count at which handoff becomes urgent; keep this at or above turnsSoft.').volatile(),
+  stepsEnabled: enabledField(DEFAULTS.stepsEnabled, 'Whether cumulative step-count thresholds participate in automatic pressure checks.'),
   stepsWatch: countField(DEFAULTS.stepsWatch, 'Cumulative step count at which the session first shows a watch status.').volatile(),
   stepsSoft: countField(DEFAULTS.stepsSoft, 'Cumulative step count at which handoff is recommended; keep this at or above stepsWatch.').volatile(),
   stepsUrgent: countField(DEFAULTS.stepsUrgent, 'Cumulative step count at which handoff becomes urgent; keep this at or above stepsSoft.').volatile(),
+  contextEnabled: enabledField(DEFAULTS.contextEnabled, 'Whether context-window usage thresholds participate in automatic pressure checks.'),
   contextWatch: ratioField(DEFAULTS.contextWatch, 'Context-window usage ratio for watch status, from 0 to 1 (0.40 = 40%).'),
   contextSoft: ratioField(DEFAULTS.contextSoft, 'Context-window usage ratio for recommended handoff, from 0 to 1; keep this at or above contextWatch.'),
   contextUrgent: ratioField(DEFAULTS.contextUrgent, 'Context-window usage ratio for urgent handoff, from 0 to 1; keep this at or above contextSoft.'),
@@ -228,12 +239,15 @@ function normalizeConfig(raw) {
     ? String(input.subagents).toLowerCase()
     : DEFAULTS.subagents
   return {
+    turnsEnabled: input.turnsEnabled !== false,
     turnsWatch,
     turnsSoft,
     turnsUrgent,
+    stepsEnabled: input.stepsEnabled !== false,
     stepsWatch,
     stepsSoft,
     stepsUrgent,
+    contextEnabled: input.contextEnabled !== false,
     contextWatch,
     contextSoft,
     contextUrgent,
@@ -269,9 +283,9 @@ function higherLevel(level, candidate) {
 /** Compute the current handoff pressure from the folded Session state. */
 function assess(state, config) {
   const ratio = state.contextWindow > 0 && state.lastInputTokens > 0 ? state.lastInputTokens / state.contextWindow : 0
-  const turnLevel = metricLevel(state.turn, config.turnsWatch, config.turnsSoft, config.turnsUrgent)
-  const stepLevel = metricLevel(state.step, config.stepsWatch, config.stepsSoft, config.stepsUrgent)
-  const contextLevel = metricLevel(ratio, config.contextWatch, config.contextSoft, config.contextUrgent)
+  const turnLevel = config.turnsEnabled ? metricLevel(state.turn, config.turnsWatch, config.turnsSoft, config.turnsUrgent) : 'low'
+  const stepLevel = config.stepsEnabled ? metricLevel(state.step, config.stepsWatch, config.stepsSoft, config.stepsUrgent) : 'low'
+  const contextLevel = config.contextEnabled ? metricLevel(ratio, config.contextWatch, config.contextSoft, config.contextUrgent) : 'low'
   const level = [turnLevel, stepLevel, contextLevel].reduce(higherLevel, 'low')
   const signals = []
   if (turnLevel !== 'low') signals.push(`turn ${state.turn} (${turnLevel})`)
@@ -334,8 +348,31 @@ function pressureText(state, assessment) {
   ].join('\n')
 }
 
+function thresholdList(items) {
+  if (items.length <= 1) return items[0] ?? ''
+  if (items.length === 2) return `${items[0]} or ${items[1]}`
+  return `${items.slice(0, -1).join(', ')}, or ${items.at(-1)}`
+}
+
 /** Static policy section shown in every system prompt. */
 function policyText(config) {
+  const recommended = []
+  const urgent = []
+  if (config.turnsEnabled) {
+    recommended.push(`turn ${config.turnsSoft}`)
+    urgent.push(`turn ${config.turnsUrgent}`)
+  }
+  if (config.stepsEnabled) {
+    recommended.push(`step ${config.stepsSoft}`)
+    urgent.push(`step ${config.stepsUrgent}`)
+  }
+  if (config.contextEnabled) {
+    recommended.push(`context ${Math.round(config.contextSoft * 100)}%`)
+    urgent.push(`context ${Math.round(config.contextUrgent * 100)}%`)
+  }
+  const thresholdLine = recommended.length === 0
+    ? 'Automatic threshold checks are disabled (自动阈值检查已关闭，仅在用户要求时交接).'
+    : `Current thresholds: recommended at ${thresholdList(recommended)}; urgent at ${thresholdList(urgent)}.`
   return `## Session longevity and handoff
 
 The host publishes a \`<session-pressure>\` block indicating pressure level (\`low\`, \`watch\`, \`recommended\`, \`urgent\`) or handoff status (\`pending\`, \`completed\`). When \`recommended\` or \`urgent\` (or requested by the user) AND at a durable checkpoint, call \`session_handoff\` once:
@@ -349,7 +386,7 @@ Every handoff (including manual) auto-creates/continues a handoff chain; \`multi
 
 Safe handoff requires \`subagents: "interrupt"\` (legacy \`keep\`/\`off\` refuse with an error without changing config): it closes the exact old subagent tree, waits for startup/cleanup, then snapshots progress. A stop timeout starts no successor (a new user request may retry the barrier); a native stop failure stays blocked—inspect/stop the failed work and manually continue in a fresh Session. The cutoff on this live root is irreversible: late child messages are archived and never authorize continuation; a new user request authorizes one old-parent turn without reopening that tree. The fresh Session re-dispatches unfinished tasks with new subagents and cannot message old children directly.
 
-Current thresholds: recommended at turn ${config.turnsSoft}, step ${config.stepsSoft}, or context ${Math.round(config.contextSoft * 100)}%; urgent at turn ${config.turnsUrgent}, step ${config.stepsUrgent}, or context ${Math.round(config.contextUrgent * 100)}%.`
+${thresholdLine}`
 }
 
 /** Render a bullet list, preserving multi-line items with indentation. */
@@ -1600,6 +1637,7 @@ function registerProjection(ctx, getConfig, getPresets) {
               soft: config.turnsSoft,
               urgent: config.turnsUrgent,
               level: assessment.turnLevel,
+              enabled: config.turnsEnabled,
             },
             {
               id: 'steps',
@@ -1608,6 +1646,7 @@ function registerProjection(ctx, getConfig, getPresets) {
               soft: config.stepsSoft,
               urgent: config.stepsUrgent,
               level: assessment.stepLevel,
+              enabled: config.stepsEnabled,
             },
             {
               id: 'context',
@@ -1616,6 +1655,7 @@ function registerProjection(ctx, getConfig, getPresets) {
               soft: config.contextSoft,
               urgent: config.contextUrgent,
               level: assessment.contextLevel,
+              enabled: config.contextEnabled,
             },
           ],
           handoffPending: Array.isArray(state.handoffPending)

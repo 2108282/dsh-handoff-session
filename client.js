@@ -80,6 +80,9 @@ window.__ModuleLoader__.load({
         thresholdReload: '重新载入',
         thresholdShortSoft: '建议',
         thresholdShortUrgent: '紧急',
+        thresholdEnableRow: '启用{label}',
+        thresholdAllDisabledHint: '自动阈值检查已关闭，仍可手动发起交接。',
+        metricDisabled: '已关闭',
         mode: '下个会话模式',
         modeInherit: '继承当前模式',
         modeHint: '切换模式也会沿用当前模型。',
@@ -157,6 +160,9 @@ window.__ModuleLoader__.load({
         thresholdReload: 'Reload',
         thresholdShortSoft: 'Suggest',
         thresholdShortUrgent: 'Urgent',
+        thresholdEnableRow: 'Enable {label}',
+        thresholdAllDisabledHint: 'Automatic threshold checks are disabled. You can still hand off manually.',
+        metricDisabled: 'Disabled',
         mode: 'Next session mode',
         modeInherit: 'Inherit current mode',
         modeHint: 'Changing modes keeps the current model.',
@@ -210,20 +216,26 @@ window.__ModuleLoader__.load({
     const LEVEL_RANK = { low: 0, watch: 1, recommended: 2, urgent: 3 }
 
     const DEFAULT_THRESHOLDS = {
+      turnsEnabled: true,
       turnsWatch: 10, turnsSoft: 20, turnsUrgent: 30,
+      stepsEnabled: true,
       stepsWatch: 250, stepsSoft: 500, stepsUrgent: 900,
+      contextEnabled: true,
       contextWatch: 0.4, contextSoft: 0.6, contextUrgent: 0.85,
     }
     const THRESHOLD_GROUPS = [
-      { id: 'turns', label: 'thresholdTurns', fields: ['turnsWatch', 'turnsSoft', 'turnsUrgent'], percent: false },
-      { id: 'steps', label: 'thresholdSteps', fields: ['stepsWatch', 'stepsSoft', 'stepsUrgent'], percent: false },
-      { id: 'context', label: 'thresholdContext', fields: ['contextWatch', 'contextSoft', 'contextUrgent'], percent: true },
+      { id: 'turns', label: 'thresholdTurns', enabledField: 'turnsEnabled', fields: ['turnsWatch', 'turnsSoft', 'turnsUrgent'], percent: false },
+      { id: 'steps', label: 'thresholdSteps', enabledField: 'stepsEnabled', fields: ['stepsWatch', 'stepsSoft', 'stepsUrgent'], percent: false },
+      { id: 'context', label: 'thresholdContext', enabledField: 'contextEnabled', fields: ['contextWatch', 'contextSoft', 'contextUrgent'], percent: true },
     ]
     const THRESHOLD_LEVELS = ['thresholdWatch', 'thresholdSoft', 'thresholdUrgent']
 
     function thresholdDraft(values) {
       return Object.fromEntries(Object.entries(DEFAULT_THRESHOLDS).map(([key, fallback]) => {
         const raw = values?.[key]
+        if (typeof fallback === 'boolean') {
+          return [key, typeof raw === 'boolean' ? raw : fallback]
+        }
         const value = typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback
         return [key, String(key.startsWith('context') ? Math.round(value * 100) : value)]
       }))
@@ -232,6 +244,7 @@ window.__ModuleLoader__.load({
     function parseThresholdDraft(draft) {
       const parsed = {}
       for (const group of THRESHOLD_GROUPS) {
+        parsed[group.enabledField] = draft?.[group.enabledField] !== false
         const values = []
         for (const field of group.fields) {
           const text = String(draft?.[field] ?? '').trim()
@@ -325,6 +338,20 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const rowSwitch = (group) => {
+        const enabled = draft[group.enabledField] !== false
+        return h('label', { className: 'dsh-handoff-switch' },
+          h('input', {
+            type: 'checkbox',
+            role: 'switch',
+            checked: enabled,
+            disabled,
+            'aria-label': t('thresholdEnableRow').replace('{label}', t(group.label)),
+            onChange: (event) => change({ ...draft, [group.enabledField]: Boolean(event.target.checked) }),
+          }),
+          h('span', { className: 'dsh-handoff-switch-track', 'aria-hidden': 'true' }),
+        )
+      }
       const fieldInput = (group, field, index) => h('input', {
         type: compact ? 'text' : 'number',
         inputMode: 'numeric',
@@ -332,11 +359,12 @@ window.__ModuleLoader__.load({
         max: group.percent ? 100 : Number.MAX_SAFE_INTEGER,
         step: 1,
         value: draft[field],
-        disabled,
+        disabled: disabled || draft[group.enabledField] === false,
         'aria-label': `${t(group.label)} · ${t(THRESHOLD_LEVELS[index])}${group.percent ? ' (%)' : ''}`,
         'aria-invalid': parsed.field === field || parsed.group === group.id || undefined,
         onChange: (event) => change({ ...draft, [field]: event.target.value }),
       })
+      const allDisabled = THRESHOLD_GROUPS.every((group) => draft[group.enabledField] === false)
       const defaults = thresholdDraft(DEFAULT_THRESHOLDS)
 
       return h(
@@ -347,19 +375,35 @@ window.__ModuleLoader__.load({
         h('p', { className: 'dsh-handoff-config-note' }, t('thresholdSettingsIntro')),
         !accepted.writable && h('p', { className: 'dsh-handoff-config-message', role: 'status' }, t('thresholdReadOnly')),
         compact && h('table', { className: 'dsh-handoff-matrix', 'aria-label': t('thresholdSettingsTitle') },
+          h('colgroup', null,
+            h('col', { className: 'dsh-handoff-matrix-label-col' }),
+            h('col'), h('col'), h('col')),
           h('thead', null, h('tr', null, h('td'),
             ...['thresholdWatch', 'thresholdShortSoft', 'thresholdShortUrgent'].map(key =>
               h('th', { scope: 'col', key }, t(key))))),
-          h('tbody', null, ...THRESHOLD_GROUPS.map(group => h('tr', { key: group.id },
-            h('th', { scope: 'row' }, t(group.id), group.percent && ' %'),
+          h('tbody', null, ...THRESHOLD_GROUPS.map(group => h('tr', {
+            key: group.id,
+            'data-enabled': draft[group.enabledField] === false ? 'false' : 'true',
+          },
+            h('th', { scope: 'row' },
+              h('div', { className: 'dsh-handoff-matrix-rowhead' },
+                h('span', { className: 'dsh-handoff-row-label' }, t(group.id), group.percent && ' %'),
+                rowSwitch(group))),
             ...group.fields.map((field, index) => h('td', { key: field, className: 'dsh-handoff-cell' },
               fieldInput(group, field, index))),
           ))),
         ),
         ...(compact ? [] : THRESHOLD_GROUPS).map((group) => h(
           'fieldset',
-          { className: 'dsh-handoff-config-group', key: group.id },
-          h('legend', null, t(group.label)),
+          {
+            className: 'dsh-handoff-config-group',
+            key: group.id,
+            'data-enabled': draft[group.enabledField] === false ? 'false' : 'true',
+          },
+          h('legend', null,
+            h('span', { className: 'dsh-handoff-config-legend' },
+              rowSwitch(group),
+              h('span', { className: 'dsh-handoff-row-label' }, t(group.label)))),
           h('div', { className: 'dsh-handoff-config-grid' }, ...group.fields.map((field, index) => {
             return h(
               'label',
@@ -370,6 +414,7 @@ window.__ModuleLoader__.load({
             )
           })),
         )),
+        allDisabled && h('p', { className: 'dsh-handoff-config-note', role: 'status' }, t('thresholdAllDisabledHint')),
         h('p', {
           className: parsed.error === undefined ? 'dsh-handoff-config-note' : 'dsh-handoff-config-message',
           role: parsed.error === undefined ? undefined : 'alert',
@@ -523,11 +568,30 @@ window.__ModuleLoader__.load({
     }
 
     function MetricBar({ id, metric, view, t }) {
+      const enabled = metric?.enabled !== false
       const info = metricValue(id, metric, view)
       const ratio = Math.max(0, Math.min(1, info.value / (info.urgent || 1)))
       const softRatio = Math.max(0, Math.min(1, info.soft / (info.urgent || 1)))
       const color = LEVEL_COLOR[metric.level] ?? LEVEL_COLOR.low
       const label = id === 'turns' ? t('turns') : id === 'steps' ? t('steps') : t('context')
+      if (!enabled) {
+        return h(
+          'div',
+          { className: 'dsh-handoff-metric dsh-handoff-metric-disabled', 'data-enabled': 'false' },
+          h(
+            'div',
+            { className: 'dsh-handoff-metric-head' },
+            h('span', { className: 'dsh-handoff-metric-label' }, label),
+            h(
+              'span',
+              { className: 'dsh-handoff-metric-value' },
+              h('strong', null, info.display),
+              h('span', { className: 'dsh-handoff-metric-soft' }, ` · ${t('metricDisabled')}`),
+            ),
+          ),
+          h('div', { className: 'dsh-handoff-track', 'aria-hidden': 'true' }),
+        )
+      }
       return h(
         'div',
         { className: 'dsh-handoff-metric' },
@@ -805,6 +869,8 @@ window.__ModuleLoader__.load({
       )
 
       function overview() {
+        const metrics = Array.isArray(view.metrics) ? view.metrics : []
+        const allMetricsDisabled = metrics.length > 0 && metrics.every((metric) => metric?.enabled === false)
         return h(
             React.Fragment, null,
             h(
@@ -815,13 +881,13 @@ window.__ModuleLoader__.load({
                 'div',
                 { className: 'dsh-handoff-status-copy' },
                 h('strong', { style: { color: accent } }, statusLabel),
-                h('p', null, succeeded ? t('doneDesc') : levelDesc(t, level)),
+                h('p', null, succeeded ? t('doneDesc') : allMetricsDisabled ? t('thresholdAllDisabledHint') : levelDesc(t, level)),
               ),
             ),
             h(
               'div',
               { className: 'dsh-handoff-metrics' },
-              ...(Array.isArray(view.metrics) ? view.metrics : []).map((metric) =>
+              ...metrics.map((metric) =>
                 h(MetricBar, { key: metric.id, id: metric.id, metric, view, t }),
               ),
             ),
@@ -1133,6 +1199,8 @@ window.__ModuleLoader__.load({
       .dsh-handoff-metric-label { color: var(--dsw-alias-label-secondary, rgba(0,0,0,.65)); }
       .dsh-handoff-metric-value strong { font-size: 11px; }
       .dsh-handoff-metric-soft { color: var(--dsw-alias-label-secondary, rgba(0,0,0,.45)); }
+      .dsh-handoff-metric-disabled .dsh-handoff-metric-label,
+      .dsh-handoff-metric-disabled .dsh-handoff-metric-value { color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.4)); }
       .dsh-handoff-track {
         position: relative;
         height: 5px;
@@ -1271,6 +1339,10 @@ window.__ModuleLoader__.load({
         border-radius: 10px;
       }
       .dsh-handoff-config-group legend { padding: 0 4px; font-size: 13px; font-weight: 600; }
+      .dsh-handoff-config-legend { display: inline-flex; align-items: center; gap: 8px; }
+      .dsh-handoff-config-group[data-enabled="false"] .dsh-handoff-row-label,
+      .dsh-handoff-config-group[data-enabled="false"] .dsh-handoff-config-field span,
+      .dsh-handoff-matrix tr[data-enabled="false"] .dsh-handoff-row-label { color: var(--dsw-alias-label-tertiary, rgba(0,0,0,.4)); }
       .dsh-handoff-matrix {
         table-layout: fixed;
         width: 100%;
@@ -1278,10 +1350,71 @@ window.__ModuleLoader__.load({
         font-size: 12px;
         font-variant-numeric: tabular-nums;
       }
+      .dsh-handoff-matrix-label-col { width: 24%; }
       .dsh-handoff-matrix th { font-weight: 500; overflow-wrap: anywhere; text-align: center; }
-      .dsh-handoff-matrix th[scope="row"] { text-align: start; }
+      .dsh-handoff-matrix th[scope="row"] { text-align: start; vertical-align: middle; }
+      .dsh-handoff-matrix-rowhead { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+      .dsh-handoff-row-label { line-height: 1.25; }
       .dsh-handoff-matrix :is(td, th) { padding: 3px; }
       .dsh-handoff-cell input { text-align: center; }
+      .dsh-handoff-switch {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        justify-content: flex-start;
+        flex: 0 0 auto;
+        min-width: 32px;
+        min-height: 22px;
+        cursor: pointer;
+      }
+      .dsh-handoff-switch input {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        min-height: 0;
+        margin: 0;
+        padding: 0;
+        opacity: 0;
+        cursor: pointer;
+      }
+      .dsh-handoff-switch input:disabled { cursor: default; }
+      .dsh-handoff-switch-track {
+        position: relative;
+        display: inline-block;
+        width: 30px;
+        height: 18px;
+        border-radius: 999px;
+        border: 1px solid var(--dsw-alias-border-l2, rgba(0,0,0,.2));
+        background: var(--dsw-alias-bg-layer-2, rgba(0,0,0,.14));
+        box-sizing: border-box;
+        transition: background .15s ease, border-color .15s ease;
+        pointer-events: none;
+      }
+      .dsh-handoff-switch-track::after {
+        content: '';
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 12px;
+        height: 12px;
+        border-radius: 999px;
+        background: #fff;
+        box-shadow: 0 1px 2px rgba(0,0,0,.22);
+        transition: transform .15s ease;
+      }
+      .dsh-handoff-switch input:checked + .dsh-handoff-switch-track {
+        border-color: var(--dsw-static-blue-500, #2563eb);
+        background: var(--dsw-static-blue-500, #2563eb);
+      }
+      .dsh-handoff-switch input:checked + .dsh-handoff-switch-track::after {
+        transform: translateX(12px);
+      }
+      .dsh-handoff-switch input:disabled + .dsh-handoff-switch-track { opacity: .5; }
+      .dsh-handoff-switch input:focus-visible + .dsh-handoff-switch-track {
+        outline: 2px solid var(--dsw-alias-label-primary);
+        outline-offset: 2px;
+      }
       .dsh-handoff-config-actions { display: flex; align-items: stretch; flex-wrap: wrap; gap: 8px; }
       .dsh-handoff-pop .dsh-handoff-config-actions { justify-content: space-between; }
       .dsh-handoff-config-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
@@ -1301,8 +1434,8 @@ window.__ModuleLoader__.load({
       }
       .dsh-handoff-config :is(input, button):focus-visible,
       .dsh-handoff-icon-button:focus-visible { outline: 2px solid var(--dsw-alias-label-primary); outline-offset: 1px; }
-      .dsh-handoff-config input[aria-invalid="true"] { border-color: var(--dsw-alias-state-error-primary); }
-      .dsh-handoff-config input:disabled { opacity: .6; }
+      .dsh-handoff-config input:not([type="checkbox"])[aria-invalid="true"] { border-color: var(--dsw-alias-state-error-primary); }
+      .dsh-handoff-config input:not([type="checkbox"]):disabled { opacity: .6; }
       .dsh-handoff-matrix input { min-width: 0; padding-inline: 2px; }
       .dsh-handoff-config-unit { margin-top: -29px; margin-inline-start: auto; padding-inline-end: 8px; pointer-events: none; }
       .dsh-handoff-config-save {
@@ -1320,7 +1453,8 @@ window.__ModuleLoader__.load({
       .dsh-handoff-config-save:disabled { opacity: .5; cursor: default; }
       @media (pointer: coarse) {
         .dsh-handoff-icon-button { width: 44px; height: 44px; }
-        .dsh-handoff-config input { min-height: 44px; font-size: 16px; }
+        .dsh-handoff-config input:not([type="checkbox"]) { min-height: 44px; font-size: 16px; }
+        .dsh-handoff-switch { min-width: 44px; min-height: 44px; }
         .dsh-handoff-config-actions button { min-height: 44px; }
       }
       @media (max-width: 520px) {

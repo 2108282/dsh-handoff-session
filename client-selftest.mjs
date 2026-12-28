@@ -526,8 +526,11 @@ function findByText(node, text) {
   const accepted = {
     status: 'ready', revision: 7, writable: true,
     value: {
+      turnsEnabled: true,
       turnsWatch: 10, turnsSoft: 20, turnsUrgent: 30,
+      stepsEnabled: true,
       stepsWatch: 250, stepsSoft: 500, stepsUrgent: 900,
+      contextEnabled: true,
       contextWatch: 0.4, contextSoft: 0.6, contextUrgent: 0.85,
     },
   }
@@ -544,7 +547,7 @@ function findByText(node, text) {
   const customDraft = {
     ...Object.fromEntries(Object.entries(accepted.value).map(([key, value]) => [
       key,
-      String(key.startsWith('context') ? Math.round(value * 100) : value),
+      typeof value === 'boolean' ? value : String(key.startsWith('context') ? Math.round(value * 100) : value),
     ])),
     turnsSoft: '22',
     contextSoft: '65',
@@ -557,9 +560,12 @@ function findByText(node, text) {
   const saveThresholds = findByText(settings, '保存阈值')
   if (saveThresholds === undefined || saveThresholds.props.disabled) throw new Error('valid threshold edits must enable Save')
   await saveThresholds.props.onClick()
-  if (savedOps?.length !== 9 || savedRevision !== 7) throw new Error('threshold save must atomically submit all values against its revision')
+  if (savedOps?.length !== 12 || savedRevision !== 7) throw new Error('threshold save must atomically submit all values against its revision')
   if (savedOps.find((operation) => operation.path[0] === 'contextSoft')?.value !== 0.65) {
     throw new Error('context percentage must convert back to the 0..1 ratio')
+  }
+  if (savedOps.find((operation) => operation.path[0] === 'turnsEnabled')?.value !== true) {
+    throw new Error('threshold save must include boolean row switches')
   }
 
   stateQueue.push(edited({ ...customDraft, turnsWatch: '25', turnsSoft: '22' }), false, false)
@@ -630,9 +636,87 @@ function findByText(node, text) {
   assert.equal(findPrimary(grid), undefined)
   assert.equal(findByText(grid, '保存阈值').props.disabled, true)
   const matrix = findControl(grid, '自动交接阈值').props.children.find(child => child?.type === 'table')
-  assert.equal(matrix.props.children[1].props.children.length, 3)
+  assert.equal(matrix.props.children.find(child => child?.type === 'tbody').props.children.length, 3)
   assert.equal((JSON.stringify(matrix).match(/"inputMode":"numeric"/g) ?? []).length, 9)
-  const steps = findControl(grid, '累计步数阈值 · 建议交接')
+  assert.equal((JSON.stringify(matrix).match(/"role":"switch"/g) ?? []).length, 3)
+  const turnsSwitch = findControl(grid, '启用轮数阈值')
+  assert.equal(turnsSwitch.props.checked, true)
+  turnsSwitch.props.onChange({ target: { checked: false } })
+  const disabledTurnsEdit = stateWrites.at(-2)
+  assert.equal(disabledTurnsEdit.draft.turnsEnabled, false)
+  assert.equal(disabledTurnsEdit.draft.turnsSoft, '20', 'toggling off must preserve existing threshold value')
+  const turnsOffPanel = panel(liveForm, disabledTurnsEdit)
+  assert.equal(findControl(turnsOffPanel, '轮数阈值 · 建议交接').props.disabled, true)
+  assert.equal(findControl(turnsOffPanel, '轮数阈值 · 建议交接').props.value, '20')
+  assert.equal(findControl(turnsOffPanel, '累计步数阈值 · 建议交接').props.disabled, false)
+  assert.equal(findControl(turnsOffPanel, '启用轮数阈值').props.disabled, false)
+  findControl(turnsOffPanel, '启用轮数阈值').props.onChange({ target: { checked: true } })
+  assert.equal(stateWrites.at(-2), undefined, 'toggling back to accepted value clears dirty edit')
+  const allOffEdit = edited({
+    ...disabledTurnsEdit.draft,
+    turnsEnabled: false, stepsEnabled: false, contextEnabled: false,
+  })
+  const allOffPanel = panel(liveForm, allOffEdit)
+  assert.ok(findByText(allOffPanel, '自动阈值检查已关闭，仍可手动发起交接。'))
+  findByText(allOffPanel, '恢复默认').props.onClick()
+  const resetAllOn = stateWrites.at(-2)
+  assert.equal(resetAllOn.draft.turnsEnabled, true)
+  assert.equal(resetAllOn.draft.stepsEnabled, true)
+  assert.equal(resetAllOn.draft.contextEnabled, true)
+  // Desktop form also disables inputs when its row switch is off and keeps values.
+  stateQueue.push(edited({ ...customDraft, contextEnabled: false }), false, undefined)
+  const desktopOff = configRegistration.component({ view: 'page', form })
+  assert.equal(findControl(desktopOff, '上下文占用阈值 · 建议交接 (%)').props.disabled, true)
+  assert.equal(findControl(desktopOff, '上下文占用阈值 · 建议交接 (%)').props.value, '65')
+  assert.equal(findControl(desktopOff, '启用上下文占用阈值').props.checked, false)
+  // Disabled switch stays blocked when a revision conflict is active.
+  snapshot = { ...accepted, revision: 9 }
+  const conflictSwitch = panel({ state: snapshot, mutate: liveForm.mutate }, disabledTurnsEdit)
+  assert.equal(findControl(conflictSwitch, '启用轮数阈值').props.disabled, true)
+  snapshot = { ...accepted, value: { ...accepted.value, stepsSoft: 555 } }
+  // Disabled coarse-pointer CSS rule must not stretch checkbox inputs.
+  const styleText = settings.props.children.find(node => node?.type === 'style').props.children
+  assert.ok(styleText.includes('input:not([type="checkbox"]) { min-height: 44px; font-size: 16px; }'))
+  assert.ok(styleText.includes('.dsh-handoff-switch { min-width: 44px; min-height: 44px; }'))
+  // English locale aria-label check.
+  language = 'en'
+  const enGrid = panel(liveForm)
+  assert.ok(findControl(enGrid, 'Enable Turn thresholds'))
+  language = 'zh'
+  // MetricBar disabled state shows "已关闭" with no progress fill or marker.
+  stateQueue.push('overview', false, '')
+  const disabledMetricPanel = render({
+    useProjection: () => ({
+      ...view,
+      level: 'low',
+      metrics: [
+        { ...view.metrics[0], level: 'low', enabled: false },
+        { ...view.metrics[1], level: 'low', enabled: false },
+        { ...view.metrics[2], level: 'low', enabled: false },
+      ],
+    }),
+  })
+  const findByClass = (node, cls) => {
+    if (node === null || typeof node !== 'object') return undefined
+    if (typeof node.props?.className === 'string' && node.props.className.split(' ').includes(cls)) return node
+    for (const child of [node.props?.children].flat()) {
+      const found = findByClass(child, cls)
+      if (found) return found
+    }
+  }
+  const disabledMetrics = findByClass(disabledMetricPanel, 'dsh-handoff-metrics')
+  const disabledMetricsText = JSON.stringify(disabledMetrics)
+  assert.ok(disabledMetricsText.includes('dsh-handoff-metric-disabled'))
+  assert.ok(disabledMetricsText.includes('已关闭'))
+  assert.ok(!disabledMetricsText.includes('dsh-handoff-fill'))
+  assert.ok(!disabledMetricsText.includes('dsh-handoff-marker'))
+  assert.ok(JSON.stringify(disabledMetricPanel).includes('自动阈值检查已关闭，仍可手动发起交接。'))
+  assert.equal(findPrimary(disabledMetricPanel).props.disabled, false, 'manual handoff button stays available when all metrics are disabled')
+  // Legacy projection without metric.enabled still renders progress bars.
+  stateQueue.push('overview', false, '')
+  const legacyPanel = render({})
+  assert.ok(JSON.stringify(findByClass(legacyPanel, 'dsh-handoff-metrics')).includes('dsh-handoff-fill'))
+  const steps = findControl(panel(liveForm), '累计步数阈值 · 建议交接')
   assert.equal(steps.props.value, '555')
   steps.props.onChange({ target: { value: '600' } })
   const changed = stateWrites.at(-2)

@@ -54,6 +54,10 @@ const state = {
 assert.equal(Config.dict.turnsSoft.meta.volatile, true, 'threshold settings are exposed as live editable fields')
 assert.equal(Config.dict.contextSoft.meta.min, 0)
 assert.equal(Config.dict.contextSoft.meta.max, 1, 'context thresholds use a 0..1 ratio')
+for (const key of ['turnsEnabled', 'stepsEnabled', 'contextEnabled']) {
+  assert.equal(Config.dict[key].meta.volatile, true, `${key} is exposed as a live editable boolean`)
+  assert.equal(Config.dict[key].meta.default, true, `${key} defaults to true`)
+}
 
 const session = {
   id: 'old-session-1',
@@ -244,7 +248,15 @@ const ctx = {
 }
 
 let configuredTurnsSoft = 20
-await apply(ctx, { turnsSoft: { get: () => configuredTurnsSoft } })
+let configuredTurnsEnabled = true
+let configuredStepsEnabled = true
+let configuredContextEnabled = true
+await apply(ctx, {
+  turnsEnabled: { get: () => configuredTurnsEnabled },
+  turnsSoft: { get: () => configuredTurnsSoft },
+  stepsEnabled: { get: () => configuredStepsEnabled },
+  contextEnabled: { get: () => configuredContextEnabled },
+})
 assert.ok(projection, 'projection registered')
 assert.ok(tool, 'tool registered')
 assert.ok(policySection, 'policy section registered')
@@ -323,6 +335,61 @@ assert.ok(policy.length < 2500, `policyText should stay concise (got ${policy.le
 configuredTurnsSoft = 23
 assert.match(policySection.text(), /recommended at turn 23/)
 assert.equal(projection.wire.view(state).metrics[0].level, 'watch')
+assert.deepEqual(projection.wire.view(state).metrics.map(m => m.enabled), [true, true, true])
+
+// Disabling individual metric rows excludes them from level/signals and policyText,
+// while preserving their configured values for when they are re-enabled.
+{
+  const prevTurn = state.turn
+  const prevStep = state.step
+  const prevTokens = state.lastInputTokens
+  try {
+    state.turn = 35 // would be urgent (turnsUrgent=30)
+    state.step = 100 // below stepsWatch=250
+    state.lastInputTokens = 10_000 // ~8%, below contextWatch=0.4
+    assert.equal(projection.wire.view(state).level, 'urgent')
+    configuredTurnsEnabled = false
+    const turnsOffView = projection.wire.view(state)
+    assert.equal(turnsOffView.metrics[0].enabled, false)
+    assert.equal(turnsOffView.metrics[0].level, 'low')
+    assert.equal(turnsOffView.metrics[0].soft, 23, 'disabling turns preserves its threshold value')
+    assert.equal(turnsOffView.level, 'low', 'disabled urgent turns must not raise overall level')
+    assert.match(pressureContext.text({ agent: { session } }), /level="low"/)
+    const turnsOffPolicy = policySection.text()
+    assert.doesNotMatch(turnsOffPolicy, /turn 23|turn 30/)
+    assert.match(turnsOffPolicy, /recommended at step 500 or context 60%/)
+    assert.match(turnsOffPolicy, /urgent at step 900 or context 85%/)
+
+    // Disabling steps and context too leaves all checks off (overall level low).
+    configuredStepsEnabled = false
+    configuredContextEnabled = false
+    state.step = 1200
+    state.lastInputTokens = 120_000
+    const allOffView = projection.wire.view(state)
+    assert.equal(allOffView.level, 'low')
+    assert.deepEqual(allOffView.metrics.map(m => m.enabled), [false, false, false])
+    assert.deepEqual(allOffView.metrics.map(m => m.level), ['low', 'low', 'low'])
+    assert.match(pressureContext.text({ agent: { session } }), /level="low"/)
+    const allOffPolicy = policySection.text()
+    assert.doesNotMatch(allOffPolicy, /Current thresholds:/)
+    assert.match(allOffPolicy, /自动阈值检查已关闭，仅在用户要求时交接/)
+
+    // Re-enabling turns restores evaluation against the preserved value.
+    configuredTurnsEnabled = true
+    const turnsBackView = projection.wire.view(state)
+    assert.equal(turnsBackView.metrics[0].enabled, true)
+    assert.equal(turnsBackView.metrics[0].level, 'urgent')
+    assert.equal(turnsBackView.level, 'urgent')
+    assert.match(policySection.text(), /recommended at turn 23; urgent at turn 30\./)
+  } finally {
+    state.turn = prevTurn
+    state.step = prevStep
+    state.lastInputTokens = prevTokens
+    configuredTurnsEnabled = true
+    configuredStepsEnabled = true
+    configuredContextEnabled = true
+  }
+}
 
 // Exercise all denoised pressureText states and transitions on a snapshot of state.
 const savedState = { ...state, handoffPending: [...state.handoffPending] }
