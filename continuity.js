@@ -266,7 +266,9 @@ export async function resolveContinuity(directory, sessionId, requested, cwd, fa
       ...(offset === 0 ? {} : { originalSequence: hop.originalSequence ?? hop.sequence }),
       sequence: hop.sequence + offset,
       parentHop: hop.parentHop === null ? (offset || null) : hop.parentHop + offset,
+      ...(hop.mainTaskHop === undefined ? {} : { mainTaskHop: hop.mainTaskHop + offset }),
     }))]
+    if (chain.mainTaskHop !== undefined) chain.mainTaskHop += offset
     continuity.parentHop += offset
   }
   chain.legacyHistoryChecked = warnings.length === 0
@@ -276,21 +278,41 @@ export async function resolveContinuity(directory, sessionId, requested, cwd, fa
 }
 
 function chainIndexMarkdown(chain) {
+  const sortedHops = [...chain.hops].sort((a, b) => a.sequence - b.sequence)
+  const importedCount = sortedHops.filter(hop => hop.imported).length
+  const latestHop = sortedHops.at(-1)
+  const statusParts = sortedHops.length === 0
+    ? ['尚无已完成交接']
+    : [`已完成 ${sortedHops.length} 跳（最新为第 ${String(latestHop.sequence).padStart(4, '0')} 跳）`]
+  if (importedCount > 0) statusParts.push(`含 ${importedCount} 跳补入的旧交接`)
+  if (chain.pendingHandoff) statusParts.push(`有待恢复交接（第 ${String(chain.pendingHandoff.sequence).padStart(4, '0')} 跳）`)
+  if (chain.historyWarnings?.length) statusParts.push(`历史回溯存在 ${chain.historyWarnings.length} 条提示`)
+  const mainHop = Number.isSafeInteger(chain.mainTaskHop) && chain.mainTaskHop >= 1 ? chain.mainTaskHop : undefined
+  const mainHopRecord = mainHop === undefined ? undefined : sortedHops.find(hop => hop.sequence === mainHop)
+  const mainHopLabel = mainHop === undefined
+    ? '（未标注）'
+    : `第 ${String(mainHop).padStart(4, '0')} 跳${mainHopRecord?.handoffPath ? `（\`${plain(mainHopRecord.handoffPath)}\`）` : ''}${chain.mainTaskNote ? ` — ${indexText(chain.mainTaskNote)}` : ''}`
   const lines = [
     `# 跨 Session 任务：${indexText(chain.title)}`, '',
     `- 链 ID：\`${chain.id}\``, `- 创建时间：${chain.createdAt}`, `- 最近更新：${chain.updatedAt}`, '',
-    '| 顺序 | 工作摘要 | 来源 Session | 新 Session | 上一轮 | 交接文档 | 转录 | 备注 |',
+    `- 链路状态：${statusParts.join('；')}`,
+    `- 主要任务要求所在链路：${mainHopLabel}`, '',
+    '| 链路序号（跳） | 工作摘要 | 来源 Session | 新 Session | 上一跳 | 交接文档 | 转录 | 备注 |',
     '|---:|---|---|---|---:|---|---|---|',
   ]
-  for (const hop of [...chain.hops].sort((a, b) => a.sequence - b.sequence)) {
+  for (const hop of sortedHops) {
     const parent = hop.parentHop === null ? '—' : String(hop.parentHop).padStart(4, '0')
     const summary = indexText(hopSummary(hop.summary)) || '—'
-    const note = hop.imported ? '补入的旧交接，原文件保留' : hop.originalSequence !== undefined ? `原记录编号 ${String(hop.originalSequence).padStart(4, '0')}` : ''
+    const notes = []
+    if (mainHop !== undefined && hop.sequence === mainHop) notes.push('主要任务要求')
+    if (hop.imported) notes.push('补入的旧交接，原文件保留')
+    else if (hop.originalSequence !== undefined) notes.push(`原记录编号 ${String(hop.originalSequence).padStart(4, '0')}`)
+    const note = notes.join('；')
     lines.push(`| ${String(hop.sequence).padStart(4, '0')} | ${summary} | \`${plain(hop.sourceSessionId)}\` | \`${plain(hop.targetSessionId)}\` | ${parent} | \`${plain(hop.handoffPath)}\` | ${transcriptReference(hop)} | ${note} |`)
   }
   if (chain.hops.some(hop => hop.originalSequence !== undefined)) lines.push('', '已补入建链之前的交接，顺序以本索引为准。历史文档正文和文件名保留原编号，未改写。')
   if (chain.historyWarnings?.length) lines.push('', '## 历史回溯提示', '', ...chain.historyWarnings.map(warning => `- ${plain(warning)}`))
-  lines.push('', '摘要仅用于定位。缺少具体细节时，按上一轮关系检索对应文档或转录卷，只读命中片段。', '')
+  lines.push('', '摘要仅用于定位。请先读最新交接文档的完整「任务目标」（以及如有「完整方案」「已完成」「未完成」），必要时回看上方标注的「主要任务要求所在链路」对应的交接文档或转录卷，确认上一跳停点后继续完成目标。', '')
   return lines.join('\n')
 }
 
@@ -324,12 +346,23 @@ export async function saveContinuity(continuity) {
 
 /** Record intent before session.create so uncertain outcomes cannot be retried blindly. */
 export async function reserveContinuityHop(continuity, hop) {
-  continuity.chain = { ...continuity.chain, pendingHandoff: hop }
+  continuity.chain = {
+    ...continuity.chain,
+    ...(hop.mainTaskHop === undefined ? {} : { mainTaskHop: hop.mainTaskHop }),
+    ...(hop.mainTaskNote === undefined ? {} : { mainTaskNote: hop.mainTaskNote }),
+    pendingHandoff: hop,
+  }
   await saveContinuity(continuity)
 }
 
 export async function persistContinuityHop(continuity, hop) {
-  const chain = { ...continuity.chain, updatedAt: hop.createdAt, hops: [...continuity.chain.hops, hop] }
+  const chain = {
+    ...continuity.chain,
+    ...(hop.mainTaskHop === undefined ? {} : { mainTaskHop: hop.mainTaskHop }),
+    ...(hop.mainTaskNote === undefined ? {} : { mainTaskNote: hop.mainTaskNote }),
+    updatedAt: hop.createdAt,
+    hops: [...continuity.chain.hops, hop],
+  }
   delete chain.pendingHandoff
   await saveContinuity({ ...continuity, chain })
   return chain

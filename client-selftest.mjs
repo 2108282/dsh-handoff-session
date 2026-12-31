@@ -275,20 +275,20 @@ function assertChainInstruction(prompt, locale) {
 }
 for (const locale of ['zh', 'en']) {
   const dictionary = translations.get(`session-handoff:${locale}`)
-  for (const field of ['reason', 'goal', 'summary', 'completed', 'remaining', 'decisions', 'files', 'verification', 'nextPrompt']) {
+  for (const field of ['reason', 'goal', 'plan', 'summary', 'completed', 'remaining', 'mainTaskHop', 'mainTaskNote', 'decisions', 'files', 'verification', 'nextPrompt']) {
     if (!dictionary.handoffPrompt.includes(field)) throw new Error(`${locale} built-in prompt missing ${field}`)
   }
   const chainRequirements = locale === 'zh'
-    ? ['自动建立或沿用交接链', '无需为此传入 multiSessionTask', '先读本轮交接文档，再读索引，各一次', '按 Session 关系按需检索历史']
-    : ['automatically starts or continues the handoff chain', 'without requiring multiSessionTask', 'read this handoff document first, then the index, once each', 'by Session relationship only for missing details']
+    ? ['自动建立或沿用交接链', '无需为此传入 multiSessionTask', 'mainTaskHop', '链路状态', '主要任务要求所在链路', '先读完任务目标', '定位上一轮目标停点']
+    : ['automatically starts or continues the handoff chain', 'without requiring multiSessionTask', 'mainTaskHop', 'chain status', 'main requirements hop', 'read the full task goal', 'locate where the previous hop stopped']
   if (chainRequirements.some((text) => !dictionary.handoffChainPrompt.includes(text))) {
-    throw new Error(`${locale} chain instruction must explain automatic chains and document-first history retrieval`)
+    throw new Error(`${locale} chain instruction must explain automatic chains, chain status, mainTaskHop, and goal-first continuation`)
   }
-  if (locale === 'zh' && (!dictionary.handoffPrompt.includes('安全检查点') || !dictionary.handoffPrompt.includes('半完成') || !dictionary.handoffChainPrompt.includes('按 Session 关系按需检索历史'))) {
-    throw new Error('Chinese default must preserve checkpoint safety and on-demand Session history retrieval')
+  if (locale === 'zh' && (!dictionary.handoffPrompt.includes('安全检查点') || !dictionary.handoffPrompt.includes('半完成') || !dictionary.handoffPrompt.includes('不要用来规定下一轮必须做什么或不能做什么'))) {
+    throw new Error('Chinese default must preserve checkpoint safety and non-prescriptive handoff rules')
   }
-  if (locale === 'en' && (!dictionary.handoffPrompt.includes('safe checkpoint') || !dictionary.handoffPrompt.includes('half-applied') || !dictionary.handoffChainPrompt.includes('by Session relationship only for missing details'))) {
-    throw new Error('English default must preserve checkpoint safety and on-demand Session history retrieval')
+  if (locale === 'en' && (!dictionary.handoffPrompt.includes('safe checkpoint') || !dictionary.handoffPrompt.includes('half-applied') || !dictionary.handoffPrompt.includes('do not use it to prescribe what the next turn must do or must not do'))) {
+    throw new Error('English default must preserve checkpoint safety and non-prescriptive handoff rules')
   }
   language = locale
   let builtinDraft

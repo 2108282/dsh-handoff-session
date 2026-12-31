@@ -60,7 +60,7 @@ async function checkModelHandoff(ctx, tool) {
     async resolveAgent(id) { return { agent: targets.get(id) } },
     async prompt({ sessionId }) { prompts.push(targets.get(sessionId).model.current()); return { accepted: true } },
   })
-  const run = agent => tool.execute({ summary: 'Model handoff', nextPrompt: 'Continue.' }, {
+  const run = agent => tool.execute({ goal: 'Verify model inheritance across handoffs.', summary: 'Model handoff', completed: [], remaining: ['Verify next hop'], mainTaskHop: 1, nextPrompt: 'Stopped after seeding model.' }, {
     agent, signal: new AbortController().signal, concludeTurn() {},
   })
   try {

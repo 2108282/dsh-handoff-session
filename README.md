@@ -9,10 +9,18 @@ DeepSeek Harness 的 Host + Client 插件：在长会话开始“降智”前，
 1. **压力投影**：折叠每个会话的 `turn/start`、`step/start`、`request/context`、`assistant/message`、`tool/call`、`tool/result` 事件，得到轮数、步数、上下文占用、累计 token、缓存命中率。
 2. **动态提示**：运行时上下文按状态分级注入 `<session-pressure>`：`low` 与 `watch` 保持固定短文本，仅在进入等级时由 DSH 自动去重注入（不再每步输出变化的轮数、步数、百分比、缓存或累计 token）；`recommended` 按每 5 个累计步数周期短提醒；`urgent` 每步提醒；`pending` / `completed` 高优先级固定短文本明确禁止重复调用。
 3. **策略段**：系统提示里加入“会话寿命与交接”规则，在 `recommended` / `urgent` 或用户明确要求交接时，于可持久化检查点调用工具。
-4. **交接工具**：`session_handoff` 先持久化 `preparing` 状态，调用原生 `drainDescendants` 关闭当前精确 root 的准入并等待整棵后代树停止（含孙级与启动中的子智能体，最多等待 30 秒）。确认停止后，才做最终子智能体快照，把目标、现状、已完成、待办、决策、关键文件、验证结果写进 `<cwd>/.dsh/handoffs/chains/<chain-id>/<编号>-handoff.md`，按配置分卷保存可检索的文本转录。每次自动建链或续链，旧交接按明确 Session 关系补入索引并保留原文件。为未完成的子智能体生成接手提示后，创建或续接新会话并发送摘要和继续指令，最后结束旧回合。新会话先读本轮交接文档、再读索引，各一次；仅缺少细节时检索对应历史。
+4. **交接工具**：`session_handoff` 先持久化 `preparing` 状态，调用原生 `drainDescendants` 关闭当前精确 root 的准入并等待整棵后代树停止（含孙级与启动中的子智能体，最多等待 30 秒）。确认停止后，才做最终子智能体快照，把完整任务目标（`goal`）、完整方案（`plan`，如有）、链路状态与主要任务要求所在跳（`mainTaskHop` / `mainTaskNote`）、当前状态（`summary`）、已完成（`completed`）、未完成（`remaining`）、决策、关键文件、验证结果及可选衔接位置说明（`nextPrompt`）写进 `<cwd>/.dsh/handoffs/chains/<chain-id>/<编号>-handoff.md`，按配置分卷保存可检索的文本转录。每次自动建链或续链，旧交接按明确 Session 关系补入索引并保留原文件。为未完成的子智能体生成接手提示后，创建或续接新会话，引导其先读完任务目标与链路状态、定位上一轮停点后再继续完成目标，最后结束旧回合。
 5. **界面**：`client.js` 在输入框下方右侧只放一个 6px 状态点 + “会话交接”四个字，不占图标位、不挡内置状态。状态点的颜色随压力从绿 → 蓝 → 琥珀 → 红逐级变化（绿=健康、蓝=留意、琥珀=建议交接、红=尽快交接；交接中为琥珀色脉冲，完成后变回绿色），「会话交接」四个字的颜色也跟着同一套等级色走；配色只用 DSH 调色板里真实存在的 token（`--dsw-alias-state-success/warn/error-primary` 与 `--dsw-static-blue-500`），不再用会被解析成近黑色的 `--dsw-alias-brand-primary`。点这四个字展开面板，能看到三项阈值进度。点“现在交接”会直接把交接指令填进输入框并发送，不需要复制提示词；这条指令可以在面板里「编辑」改成自己的说法，也可以在配置里设 `handoffPrompt`。交接完成后会自动切到新会话，也可以手动点“打开新会话”。
 
-新会话不会看到旧对话，所以工具参数里的 `summary` 和 `nextPrompt` 必须是自包含的。
+新会话不会看到旧对话，所以交接时须完整填写 `goal`、`summary`、`completed`、`remaining` 和 `mainTaskHop`（有方案时同时写全 `plan`）；`nextPrompt` 为可选的衔接位置说明。
+
+## 0.9.17 更新
+
+- **完整任务目标与方案**：`goal` 改为必填非空字段（不再允许空串或压缩成一句空话）；新增可选 `plan` 字段，已有方案时完整写入交接文档 `## 完整方案` 与新会话开场消息的 `完整方案：` 段，未制定方案时可省略。
+- **显式已完成 / 未完成**：`completed` 与 `remaining` 均改为必填字符串数组（暂无可填 `[]`），交接文档与开场消息始终渲染 `已完成` 和 `未完成` 两节（空数组明确显示 `（暂无）` / `(none)`），避免“待办”措辞造成歧义。
+- **目标优先、非指令式衔接**：移除旧开场消息中“已读且未变的内容不重复读”与“从首项待办继续”等限制性指令；改为 3 步引导——先完整读完任务目标（及完整方案、已完成/未完成）与任务链索引、按需回看主要任务要求所在跳、定位上一轮目标停点后继续完成目标。`nextPrompt` 改为可选，标题调整为 `衔接位置说明`（`Handoff position notes`），仅记录停点位置，不规定下一轮必须做什么或不能做什么。
+- **链路状态与主要任务要求所在跳**：新增必填整数 `mainTaskHop`（从 1 开始，校验不得超过当前链路跳数）和可选 `mainTaskNote`。交接文档、新会话开场消息、`chain.json` 与 `index.md` 统一展示 `链路状态`（当前第几跳、已完成几跳及范围、上一跳、补入旧交接数与历史提示）和 `主要任务要求所在链路`（精确跳号、对应文档/转录路径与备注）；`index.md` 表格备注列标记 `主要任务要求`。前序历史补入导致编号重排时，`continuity.js` 会同步偏移 `mainTaskHop`。链路序号统一称为 `跳`，避免与对话轮次混淆。
+- **提示词与自测同步**：更新 Host `policyText()`、工具描述与 `client.js` 中英文内置手动交接提示词；补齐 `selftest.mjs`、`client-selftest.mjs`、`runtime-selftest.mjs` 对新契约及多跳场景的断言。本次仅升级 GitHub 版本与代码，不发布 npm。
 
 ## 0.9.16 更新
 
@@ -229,8 +237,14 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 ```json
 {
-  "summary": "第一阶段已完成，当前状态和约束……",
-  "nextPrompt": "从下一项待办继续，并验证结果。",
+  "goal": "完整任务目标、范围与交付要求……",
+  "plan": "如有既定方案，此处完整写出各步骤与关键设计……",
+  "mainTaskHop": 1,
+  "mainTaskNote": "第 1 跳用户原始需求与已确认方案。",
+  "summary": "第一阶段已完成，当前状态和停点位置……",
+  "completed": ["已完成第一阶段实现与校验。"],
+  "remaining": ["完成第二阶段实现。", "运行全量回归测试。"],
+  "nextPrompt": "停在第一阶段收尾处（可选，仅记录停点，不规定下一步必做/禁做）。",
   "multiSessionTask": { "title": "跨阶段升级任务" }
 }
 ```
@@ -255,7 +269,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 
 多个前序候选、循环、跨链冲突时不会猜测或抢占已有链。回溯在边界停止并将限制写入索引和新会话提示；已存在的循环后继或多个后继会阻止交接。扫描限于交接根目录的生成文档，最多 2000 份、每份 2 MB，不读历史转录正文；扫描不完整且无法排除已有后继时会拒绝盲目创建。创建前落盘 `pendingHandoff` 意图，若创建结果不确定则要求先核对，明确使用 `forceNew` 才允许创建替代。
 
-新会话提示保留摘要、继续指令、历史回溯告警与子智能体接手信息，只列本轮文档和索引两个入口。提示要求各读一次，已读且未变的内容不重复读；只在缺具体细节时通过索引定位历史，不自动 `@` 引用旧会话。这是阅读指导，不拦截必要的文件复核。关闭 `transcript` 或转录写入失败时仍保留交接链，索引标明不可用或写入失败。
+新会话提示包含链路状态、主要任务要求所在跳（及其文档/转录路径与备注）、完整任务目标、完整方案（如有）、当前状态、已完成、未完成、可选衔接位置说明、历史回溯告警与子智能体接手信息。提示引导新会话先完整读完任务目标与任务链索引，定位上一轮停点后再继续完成目标，不把旧交接写成规定下一轮必须做什么或不能做什么的指令，也不自动 `@` 引用旧会话。`index.md` 以 `跳` 标记链路序号并在备注列标识 `主要任务要求`。关闭 `transcript` 或转录写入失败时仍保留交接链，索引标明不可用或写入失败。
 
 ### 子智能体交接
 
@@ -279,7 +293,7 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 - **在面板里改**：点开「会话交接」→「交接提示词」→「编辑」，改完点「保存」。文案存在这台设备的浏览器 `localStorage`（键 `dsh-handoff-session.handoffPrompt`），刷新、重启 DSH 都还在；「恢复默认」清掉本地覆盖。
 - **在配置里改**：`cordis.patch.yml` 的 `handoffPrompt`，对所有设备生效，也是面板默认显示的内容；面板里保存的文案会覆盖它。
 - 两种都支持 `{level}`（当前等级文字）、`{pct}`（上下文占比）、`{turn}`、`{step}` 占位符，发送前会替换成当前值；留空即用内置文案。
-- 发送时会按需补上一段简短交接链说明：工具自动建链或续链，不需要为此传 `multiSessionTask`；工具已提供文档、索引的阅读顺序，`nextPrompt` 无须重复。内置文案已包含这段说明，不会重复追加；本地保存的自定义文字和配置原文都不会被改写。
+- 发送时会按需补上一段简短交接链说明：工具自动建链或续链，不需要为此传 `multiSessionTask`；需通过 `mainTaskHop`（可选 `mainTaskNote`）标明主要任务要求在链路第几跳，插件会说明链路状态并引导新会话先读完任务目标、定位上一轮停点后再继续。内置文案已包含这段说明，不会重复追加；本地保存的自定义文字和配置原文都不会被改写。
 - 选了「下个会话模式」时，模式说明仍然会追加在指令末尾，不受自定义文案影响。
 
 ## 兼容性
@@ -305,6 +319,8 @@ node market/prep-catalog-entry.mjs --owner <你的 GitHub 用户名>
 - 真实 GUI（desktop profile，0.5.1 时代验证；当前已升到 0.6.0 并改名为 `dsh-handoff-session`）已由用户确认：`Ctrl+R` 刷新后“会话交接”入口可见，弹层里“下个会话模式”下拉框列出 `标准` / `PTC` / `极简` / `创造` 并能选中“创造模式”；`plugin_manager list_plugins` 同时显示 `include:preset-standard` / `preset-ptc` / `preset-minimal` / `preset-cordis` 均 active，`include:session-handoff` active。
 - 真实 GUI 已确认自动跳转有效：交接后界面自动切到新会话，无需手动点“打开新会话”。选中“创造模式”后交接文档头部记 `Agent 预设: cordis`，新会话的工具集里也确实带 `cordis_inspect_*`（Agent Teams 同样可用），说明下拉选择按 `提示词 → agentPreset → 创建请求` 全链路生效。
 - 子智能体交接（0.8.0）在真实 GUI 里跑过一遍：旧会话派出 `quick`（已完成）与 `slow`（`Start-Sleep -Seconds 600`）两个子智能体后立即交接；交接文档出现 `## 子智能体 (2/2)`，`slow` 状态为“交接时仍在运行，已请求打断”；续接提示里出现 `## 子智能体接手` 与 `slow` 的自包含接手提示（原任务、已有进度、最后工具）。此时 `slow` 的后台作业在交接瞬间被 `kill`（会话日志 `status: killed`，`turn/end: aborted`），600 秒后也没有写出 `slow-done.txt`，进程表无残留。
+
+0.9.17 已在临时隔离目录通过 `node --check`（`continuity.js`、`index.js`、`client.js`）以及全部 5 套自测：`admission-selftest.mjs`、`continuity-selftest.mjs`、`client-selftest.mjs`、`runtime-selftest.mjs` 与 `selftest.mjs`（含 `goal`/`completed`/`remaining`/`mainTaskHop` 校验、可选 `plan`/`nextPrompt` 及多跳链路状态与主要任务要求引用断言）。
 
 0.9.9 的自动化回归入口为 `node selftest.mjs`、`node client-selftest.mjs`、`node admission-selftest.mjs` 和 `node continuity-selftest.mjs`。Host 自测覆盖异步投影就绪与注册失败；准入自测检查旧 parent 的执行边界、迟到消息归档及停止屏障；这些自测不能替代原生整树停止的真实会话验证。
 

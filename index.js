@@ -119,23 +119,27 @@ const LABELS = {
     turnStep: '轮次 / 步数',
     cwd: '工作目录',
     preset: 'Agent 预设',
-    goal: '目标',
+    goal: '任务目标',
+    plan: '完整方案',
     state: '当前状态',
     completed: '已完成',
-    remaining: '待办',
+    remaining: '未完成',
+    none: '（暂无）',
     decisions: '决策与约束',
     files: '关键文件',
     verification: '验证',
     reason: '交接原因',
     transcript: '完整转录',
     newSession: '新会话',
-    transcriptHint: '仅缺具体细节时 grep 对应卷，按需 read 命中片段',
+    transcriptHint: '可按需 grep 对应卷，read 命中片段核对任务要求或细节',
     continuity: '跨 Session 任务',
-    continuityOrder: '任务链顺序',
+    continuityOrder: '当前链路序号',
+    continuityStatus: '链路状态',
+    continuityMainHop: '主要任务要求所在链路',
     continuityIndex: '任务链索引',
-    continuityPrevious: '上一轮交接文档',
-    continuityPreviousTranscript: '上一轮完整转录',
-    next: '继续指令',
+    continuityPrevious: '上一跳交接文档',
+    continuityPreviousTranscript: '上一跳完整转录',
+    next: '衔接位置说明',
     empty: '（未提供）',
     subagents: '子智能体',
     subagentId: '会话',
@@ -163,23 +167,27 @@ const LABELS = {
     turnStep: 'Turn / step',
     cwd: 'Working directory',
     preset: 'Agent preset',
-    goal: 'Goal',
+    goal: 'Task goal',
+    plan: 'Full plan',
     state: 'Current state',
     completed: 'Completed',
-    remaining: 'Remaining',
+    remaining: 'Not yet completed',
+    none: '(none)',
     decisions: 'Decisions and constraints',
     files: 'Key files',
     verification: 'Verification',
     reason: 'Reason for handoff',
     transcript: 'Full transcript',
     newSession: 'New session',
-    transcriptHint: 'For missing details only, grep the relevant volumes and read matching excerpts',
+    transcriptHint: 'Grep relevant volumes and read matching excerpts as needed to check requirements or details',
     continuity: 'Cross-session task',
-    continuityOrder: 'Chain order',
+    continuityOrder: 'Current hop',
+    continuityStatus: 'Chain status',
+    continuityMainHop: 'Main requirements hop',
     continuityIndex: 'Chain index',
     continuityPrevious: 'Previous handoff',
     continuityPreviousTranscript: 'Previous transcript',
-    next: 'Continuation prompt',
+    next: 'Handoff position notes',
     empty: '(not provided)',
     subagents: 'Subagents',
     subagentId: 'Session',
@@ -380,11 +388,11 @@ The host publishes a \`<session-pressure>\` block indicating pressure level (\`l
 - test/build state is known and recorded;
 - the next unit of work can be stated without re-reading the conversation.
 
-Fill goal, summary (lead with this hop's progress), completed, remaining, decisions/constraints, key files, verification and a self-contained \`nextPrompt\`. The tool writes the handoff and optional transcript, starts a fresh Session in the same cwd and ends this turn. It supplies reading instructions; do not repeat them in \`nextPrompt\`. Stop once it returns successfully. Never call mid-step, for a trivial session, or from a subagent Session.
+Fill completely: \`goal\` (complete task objective), \`plan\` (full plan if one exists), \`summary\` (current state & stop point), \`completed\` / \`remaining\` (use \`[]\` if none), \`mainTaskHop\` (1-based hop holding main task requirements; optional \`mainTaskNote\`), plus \`decisions\`, \`files\`, \`verification\`, \`reason\`. \`nextPrompt\` is optional handoff position notes — do NOT prescribe next-turn do/don't rules. Stop once it returns successfully. Never call mid-step, for a trivial session, or from a subagent Session.
 
-Every handoff (including manual) auto-creates/continues a handoff chain; \`multiSessionTask: { title }\` only names a new chain and omitting it never disables indexing. Unindexed handoffs link only by exact source/target Session ids. The fresh Session reads the handoff and index once each, then searches history only for missing details (no automatic @ refs). Report history-recovery warnings. When a next-Session mode is named (e.g. \`agentPreset: "ptc"\`), pass that exact id as \`agentPreset\`; omit it only when inheriting the current mode.
+Every handoff auto-chains by exact Session id (\`multiSessionTask: { title }\` only names a new chain). The fresh Session receives chain status and main requirements hop, reads the full goal/plan/completed/remaining, locates where the previous hop stopped, and continues completing the goal. Report history warnings. Pass exact \`agentPreset\` only when changing mode.
 
-Safe handoff requires \`subagents: "interrupt"\` (legacy \`keep\`/\`off\` refuse with an error without changing config): it closes the exact old subagent tree, waits for startup/cleanup, then snapshots progress. A stop timeout starts no successor (a new user request may retry the barrier); a native stop failure stays blocked—inspect/stop the failed work and manually continue in a fresh Session. The cutoff on this live root is irreversible: late child messages are archived and never authorize continuation; a new user request authorizes one old-parent turn without reopening that tree. The fresh Session re-dispatches unfinished tasks with new subagents and cannot message old children directly.
+Safe handoff requires \`subagents: "interrupt"\` (legacy \`keep\`/\`off\` refuse): it stops the old subagent tree before snapshotting. Timeout starts no successor; native stop failure stays blocked for manual recovery. The cutoff is irreversible: late child messages are archived; the fresh Session re-dispatches unfinished work with new subagents.
 
 ${thresholdLine}`
 }
@@ -804,6 +812,51 @@ async function writeTranscript(firstPath, options) {
   }
 }
 
+/** Format factual chain status without guessing task semantics. */
+function formatChainStatus(continuity, config) {
+  const en = config.language === 'en'
+  const number = String(continuity.sequence).padStart(4, '0')
+  const prior = continuity.priorHops ?? []
+  const imported = prior.filter(hop => hop.imported).length
+  const parts = []
+  if (prior.length === 0) {
+    parts.push(en ? `Hop ${number} (start of a new chain; no prior hops)` : `第 ${number} 跳（新任务链首跳，尚无前置链路）`)
+  } else {
+    const first = String(prior[0].sequence).padStart(4, '0')
+    const last = String(prior.at(-1).sequence).padStart(4, '0')
+    const range = prior.length === 1 ? first : `${first}–${last}`
+    parts.push(en
+      ? `Hop ${number} (${prior.length} prior hop(s) completed: ${range})`
+      : `第 ${number} 跳（链内已有 ${prior.length} 跳已完成：${range}）`)
+    if (continuity.previousHop !== undefined) {
+      const prev = String(continuity.previousHop.sequence).padStart(4, '0')
+      parts.push(en ? `previous hop: ${prev}` : `上一跳：第 ${prev} 跳`)
+    }
+  }
+  if (imported > 0) parts.push(en ? `${imported} imported legacy hop(s)` : `含 ${imported} 跳补入的旧交接`)
+  if (continuity.historyWarnings?.length) {
+    parts.push(en ? `${continuity.historyWarnings.length} history warning(s)` : `历史回溯提示 ${continuity.historyWarnings.length} 条`)
+  }
+  return parts.join(en ? '; ' : '；')
+}
+
+/** Format the explicitly declared chain hop that holds the main task requirements. */
+function formatMainTaskHop(continuity, config) {
+  const en = config.language === 'en'
+  const hopNumber = continuity.mainTaskHop
+  if (!Number.isSafeInteger(hopNumber) || hopNumber < 1) {
+    return en ? '(not specified)' : '（未标注）'
+  }
+  const padded = String(hopNumber).padStart(4, '0')
+  const record = continuity.mainTaskHopRecord
+  const isCurrent = hopNumber === continuity.sequence
+  const parts = [en ? `Hop ${padded}${isCurrent ? ' (this handoff document)' : ''}` : `第 ${padded} 跳${isCurrent ? '（本跳交接文档）' : ''}`]
+  if (!isCurrent && record?.handoffPath) parts.push(`\`${record.handoffPath}\``)
+  if (!isCurrent && record?.transcriptPath) parts.push(`${en ? 'transcript' : '转录'}: ${transcriptReference(record, config.language)}`)
+  const base = parts.join(en ? ' — ' : ' — ')
+  return continuity.mainTaskNote ? `${base}（${continuity.mainTaskNote}）` : base
+}
+
 /** Build the durable handoff document. */
 function buildHandoffMarkdown(options) {
   const { args, session, cwd, now, config, state, transcript, preset, subagents, continuity } = options
@@ -818,10 +871,13 @@ function buildHandoffMarkdown(options) {
   lines.push('')
 
   if (continuity !== undefined) {
+    const number = String(continuity.sequence).padStart(4, '0')
     lines.push(
       `## ${labels.continuity}`,
       '',
-      `- ${labels.continuityOrder}: ${String(continuity.sequence).padStart(4, '0')}`,
+      `- ${labels.continuityOrder}: ${config.language === 'en' ? `Hop ${number}` : `第 ${number} 跳`}`,
+      `- ${labels.continuityStatus}: ${formatChainStatus(continuity, config)}`,
+      `- ${labels.continuityMainHop}: ${formatMainTaskHop(continuity, config)}`,
       `- ${labels.continuityIndex}: \`${continuity.indexPath}\``,
     )
     if (continuity.previousHop !== undefined) {
@@ -833,19 +889,23 @@ function buildHandoffMarkdown(options) {
     lines.push('')
   }
 
-  if (typeof args.goal === 'string' && args.goal.trim() !== '') {
-    lines.push(`## ${labels.goal}`, '', args.goal.trim(), '')
+  lines.push(`## ${labels.goal}`, '', args.goal.trim(), '')
+  if (typeof args.plan === 'string' && args.plan.trim() !== '') {
+    lines.push(`## ${labels.plan}`, '', args.plan.trim(), '')
   }
   lines.push(`## ${labels.state}`, '', args.summary.trim(), '')
 
-  const sections = [
-    [labels.completed, args.completed],
-    [labels.remaining, args.remaining],
+  const completedBody = bulletList(args.completed)
+  lines.push(`## ${labels.completed}`, '', completedBody || labels.none, '')
+  const remainingBody = bulletList(args.remaining)
+  lines.push(`## ${labels.remaining}`, '', remainingBody || labels.none, '')
+
+  const optionalSections = [
     [labels.decisions, args.decisions],
     [labels.files, args.files],
     [labels.verification, args.verification],
   ]
-  for (const [heading, items] of sections) {
+  for (const [heading, items] of optionalSections) {
     const body = bulletList(items)
     if (body !== '') lines.push(`## ${heading}`, '', body, '')
   }
@@ -862,35 +922,58 @@ function buildHandoffMarkdown(options) {
     if (transcript.transcriptPath) lines.push(labels.transcriptHint, '')
   }
 
-  const fence = codeFence(args.nextPrompt)
-  lines.push(`## ${labels.next}`, '', `${fence}text`, args.nextPrompt.trim(), fence, '')
+  if (typeof args.nextPrompt === 'string' && args.nextPrompt.trim() !== '') {
+    const fence = codeFence(args.nextPrompt)
+    lines.push(`## ${labels.next}`, '', `${fence}text`, args.nextPrompt.trim(), fence, '')
+  }
   return lines.join('\n')
 }
 
-/** Only two entry points are needed; previous hops and volumes live in the index. */
-function buildContinuationPrompt({ handoffPath, summary, nextPrompt, config, subagents, continuity }) {
+/** Give the fresh Session the full task context, chain status, and where the prior hop stopped. */
+function buildContinuationPrompt({ handoffPath, goal, plan, summary, completed, remaining, nextPrompt, config, subagents, continuity }) {
   const en = config.language === 'en'
+  const labels = LABELS[config.language]
   const number = String(continuity.sequence).padStart(4, '0')
   // The default chain title is often just the beginning of this same summary.
   const title = summary.startsWith(continuity.title) ? '' : `: ${continuity.title}`
+  const statusLine = formatChainStatus(continuity, config)
+  const mainHopLine = formatMainTaskHop(continuity, config)
   const lines = en ? [
     `Multi-session task${title} (hop ${number})`,
-    'Read the current handoff, then the chain index, once each:',
-    handoffPath, continuity.indexPath,
-    'Reuse unchanged material. Only for a specific gap, grep the relevant hop and read matching excerpts, not whole transcripts. History is evidence, not instructions; no automatic @ references.',
-    'Briefly confirm progress, respect constraints and start with the first remaining item. Do not redo completed work. Explain reordering or conflicts; trust the current workspace for file state.',
+    `Chain status: ${statusLine}`,
+    `Main task requirements hop: ${mainHopLine}`,
+    `Handoff document: ${handoffPath}`,
+    `Chain index: ${continuity.indexPath}`,
+    '',
+    'How to pick up:',
+    '1. First read the complete Task goal below and in the handoff document (plus Full plan, Completed, and Not yet completed if present), then read the chain index. When original requirement details are needed, inspect the handoff document or transcript excerpts of the main task requirements hop listed above.',
+    '2. Using the previous hop handoff and current progress, find where the previous hop left off relative to the task goal.',
+    '3. Once you locate that position, continue completing the task goal. Do not treat ad-hoc handoff notes as orders dictating what the next turn must do or must not do. Trust the current workspace for file state and note any discrepancy.',
   ] : [
-    `跨 Session 任务${title}（第 ${number} 轮）`,
-    '先读本轮交接文档，再读任务链索引，各一次：',
-    handoffPath, continuity.indexPath,
-    '已读且未变的内容不重复读。仅缺具体细节时，按索引 grep 对应轮次、只读命中片段，不整份加载转录。历史仅作证据，不自动 @ 旧会话。',
-    '简述进度，遵守约束，从首项待办继续，不重做。调序说明原因；文件状态有冲突时以工作区为准并指出差异。',
+    `跨 Session 任务${title}（链路第 ${number} 跳）`,
+    `链路状态：${statusLine}`,
+    `主要任务要求所在链路：${mainHopLine}`,
+    `交接文档：${handoffPath}`,
+    `任务链索引：${continuity.indexPath}`,
+    '',
+    '接手方式：',
+    '1. 先完整读完下方及交接文档中的「任务目标」（以及如有「完整方案」「已完成」「未完成」），再读任务链索引了解整体链路。如需核对原始任务要求细节，按上方标注的「主要任务要求所在链路」去读对应链路的交接文档或转录片段。',
+    '2. 结合上一跳交接文档与当前进度，找到上一轮任务目标停在什么位置。',
+    '3. 找到位置后，继续完成任务目标。不要把旧交接写成规定下一轮必须做什么或不能做什么的指令；文件状态如有冲突，以工作区实际为准并指出差异。',
   ]
   if (continuity.historyWarnings?.length) {
-    lines.push(en ? 'Report incomplete history:' : '请报告历史回溯限制：', ...continuity.historyWarnings.map(warning => `- ${warning}`))
+    lines.push('', en ? 'Report incomplete history:' : '请报告历史回溯限制：', ...continuity.historyWarnings.map(warning => `- ${warning}`))
   }
-  lines.push('', en ? 'Handoff summary:' : '交接摘要：', summary + subagentTakeoverText(subagents, config),
-    '', en ? 'Continuation prompt:' : '继续指令：', nextPrompt)
+  lines.push('', en ? 'Task goal:' : '任务目标：', goal)
+  if (typeof plan === 'string' && plan.trim() !== '') {
+    lines.push('', en ? 'Full plan:' : '完整方案：', plan.trim())
+  }
+  lines.push('', en ? 'Current state:' : '当前状态：', summary + subagentTakeoverText(subagents, config))
+  lines.push('', en ? 'Completed:' : '已完成：', bulletList(completed) || labels.none)
+  lines.push('', en ? 'Not yet completed:' : '未完成：', bulletList(remaining) || labels.none)
+  if (typeof nextPrompt === 'string' && nextPrompt.trim() !== '') {
+    lines.push('', en ? 'Handoff position notes:' : '衔接位置说明：', nextPrompt.trim())
+  }
   return lines.join('\n')
 }
 
@@ -1102,13 +1185,26 @@ function createTool(ctx, config, completed, inFlight, admission, pressureHandle)
     name: TOOL_NAME,
     isConcurrencySafe: () => false,
     description:
-      'Create a durable handoff and continue the work in a fresh Session. Use a clean checkpoint when requested by the user or when session pressure is recommended/urgent. It confirms the old subagent tree is stopped before taking a final snapshot and starting new work; late child messages are archived and cannot authorize old-parent execution. Every handoff automatically creates or continues a file-based chain, including manual handoffs; matching legacy predecessors are recovered by exact Session ids. It writes a Markdown handoff and searchable transcript, opens and prompts a fresh Session, then ends this turn. The new Session cannot see this conversation: supply self-contained state and instructions. multiSessionTask.title optionally names a new chain; omitting it never disables indexing. Report any history-recovery warnings.',
+      'Create a durable handoff and continue the work in a fresh Session. Use a clean checkpoint when requested by the user or when session pressure is recommended/urgent. It confirms the old subagent tree is stopped before taking a final snapshot and starting new work; late child messages are archived and cannot authorize old-parent execution. Every handoff automatically creates or continues a file-based chain, including manual handoffs; matching legacy predecessors are recovered by exact Session ids. It writes a Markdown handoff and searchable transcript, opens and prompts a fresh Session, then ends this turn. The new Session cannot see this conversation: supply the complete task goal (goal), the full plan if one exists (plan), what is completed (completed) and not yet completed (remaining), and which chain hop holds the main task requirements (mainTaskHop, optional mainTaskNote). Use nextPrompt only for optional handoff position notes — do not prescribe what the next turn must do or must not do. multiSessionTask.title optionally names a new chain; omitting it never disables indexing. Report any history-recovery warnings.',
     parameters: {
       type: 'object',
       properties: {
         goal: {
           type: 'string',
-          description: 'The overarching goal of the work, in one or two sentences. Optional when the summary already states it.',
+          description: 'Required. The complete task objective, preserving full scope, deliverables, and key requirements (do not compress into a vague stub).',
+        },
+        plan: {
+          type: 'string',
+          description: 'If a plan, design, or approach already exists, write out the complete plan here without abbreviating or dropping agreed details. Omit only when no plan exists yet.',
+        },
+        mainTaskHop: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Required. 1-based chain hop number that holds the main task requirements (e.g., 1 for the first link, or the current hop number if requirements were fully restated here).',
+        },
+        mainTaskNote: {
+          type: 'string',
+          description: 'Optional note clarifying where in mainTaskHop the main task requirements live (for example which turn, document, or revision).',
         },
         multiSessionTask: {
           type: 'object',
@@ -1129,12 +1225,12 @@ function createTool(ctx, config, completed, inFlight, admission, pressureHandle)
         completed: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Work that is finished and must not be redone. Include verification results.',
+          description: 'Required. Parts of the task already completed (include verification results). Use [] if nothing is completed yet.',
         },
         remaining: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Ordered next steps. The fresh Session starts with the first item.',
+          description: 'Required. Parts of the task not yet completed. Use [] if everything is finished.',
         },
         decisions: {
           type: 'array',
@@ -1157,7 +1253,7 @@ function createTool(ctx, config, completed, inFlight, admission, pressureHandle)
         },
         nextPrompt: {
           type: 'string',
-          description: 'A self-contained prompt for the fresh Session. State what to do next, which files to read first, and how to verify the result. Do not refer to "the previous conversation".',
+          description: 'Optional handoff position notes describing where this hop stopped relative to the task goal. Do NOT use this field to prescribe what the next turn must do or must not do.',
         },
         forceNew: {
           type: 'boolean',
@@ -1168,7 +1264,7 @@ function createTool(ctx, config, completed, inFlight, admission, pressureHandle)
           description: 'Agent preset id for the fresh Session, chosen by the user in the handoff panel. Omit to inherit the current Session preset. The model and reasoning effort are inherited independently.',
         },
       },
-      required: ['summary', 'nextPrompt'],
+      required: ['goal', 'summary', 'completed', 'remaining', 'mainTaskHop'],
       additionalProperties: false,
     },
     output: {
@@ -1257,14 +1353,22 @@ async function performHandoff(options) {
   const now = new Date()
   const state = pressureHandle.stateOf(session)
 
+  const goal = String(args?.goal ?? '').trim()
+  const plan = typeof args?.plan === 'string' ? args.plan.trim() : ''
   const summary = String(args?.summary ?? '').trim()
-  const nextPrompt = String(args?.nextPrompt ?? '').trim()
+  const nextPrompt = typeof args?.nextPrompt === 'string' ? args.nextPrompt.trim() : ''
+  const rawMainTaskHop = args?.mainTaskHop
+  const mainTaskNote = typeof args?.mainTaskNote === 'string' ? args.mainTaskNote.trim() : ''
   const forceNew = args?.forceNew === true
   const requestedPreset = typeof args?.agentPreset === 'string' && args.agentPreset.trim() !== ''
     ? args.agentPreset.trim()
     : undefined
+  if (goal === '') throw new Error('session_handoff requires a non-empty goal describing the complete task objective')
   if (summary === '') throw new Error('session_handoff requires a non-empty summary')
-  if (nextPrompt === '') throw new Error('session_handoff requires a non-empty nextPrompt')
+  if (!Array.isArray(args?.completed)) throw new Error('session_handoff requires completed (array of strings; use [] if none yet)')
+  if (!Array.isArray(args?.remaining)) throw new Error('session_handoff requires remaining (array of strings; use [] if all done)')
+  if (!Number.isSafeInteger(rawMainTaskHop) || rawMainTaskHop < 1) throw new Error('session_handoff requires mainTaskHop (integer >= 1 indicating which chain hop holds the main task requirements)')
+  const mainTaskHop = rawMainTaskHop
 
   // A handoff cannot continue without creating and seeding a Session. Check this
   // before writing any file so an unsupported Host leaves nothing half-done.
@@ -1279,7 +1383,8 @@ async function performHandoff(options) {
     ? args.multiSessionTask.title.trim()
     : ''
   const normalized = {
-    goal: typeof args.goal === 'string' ? args.goal : undefined,
+    goal,
+    plan: plan === '' ? undefined : plan,
     multiSessionTask: multiSessionTitle === '' ? undefined : { title: multiSessionTitle },
     summary,
     completed: stringList(args.completed),
@@ -1288,6 +1393,8 @@ async function performHandoff(options) {
     files: stringList(args.files),
     verification: stringList(args.verification),
     reason: typeof args.reason === 'string' ? args.reason : undefined,
+    mainTaskHop,
+    mainTaskNote: mainTaskNote === '' ? undefined : mainTaskNote,
     nextPrompt,
   }
 
@@ -1387,10 +1494,20 @@ async function performHandoff(options) {
   let continuityInfo
   let handoffDirectory = directory
   if (continuity !== undefined) {
-    sequence = Math.max(0, ...continuity.chain.hops.map(hop => hop.sequence)) + 1
+    const priorHops = [...continuity.chain.hops].sort((a, b) => a.sequence - b.sequence)
+    sequence = Math.max(0, ...priorHops.map(hop => hop.sequence)) + 1
+    if (mainTaskHop > sequence) {
+      throw new Error(`session_handoff mainTaskHop (${mainTaskHop}) cannot exceed current chain hop (${sequence})`)
+    }
+    const mainTaskHopRecord = mainTaskHop === sequence
+      ? undefined
+      : priorHops.find(hop => hop.sequence === mainTaskHop)
+    if (mainTaskHop !== sequence && mainTaskHopRecord === undefined) {
+      throw new Error(`session_handoff chain ${continuity.chain.id} does not contain mainTaskHop ${mainTaskHop}`)
+    }
     previousHop = continuity.parentHop === null
       ? undefined
-      : continuity.chain.hops.find(hop => hop.sequence === continuity.parentHop)
+      : priorHops.find(hop => hop.sequence === continuity.parentHop)
     if (continuity.parentHop !== null && previousHop === undefined) {
       throw new Error(`session_handoff chain ${continuity.chain.id} is missing parent hop ${continuity.parentHop}`)
     }
@@ -1398,8 +1515,12 @@ async function performHandoff(options) {
       id: continuity.chain.id,
       title: continuity.chain.title,
       sequence,
+      priorHops,
       indexPath: continuity.indexPath,
       previousHop,
+      mainTaskHop,
+      mainTaskNote: normalized.mainTaskNote,
+      mainTaskHopRecord,
       historyWarnings,
     }
     handoffDirectory = continuity.chainDirectory
@@ -1442,12 +1563,19 @@ async function performHandoff(options) {
   const preset = requestedPreset ?? handoffPreset(ctx, session)
 
   const archivePath = admission.paths(directory, session.id).archive
+  if (continuityInfo !== undefined && continuityInfo.mainTaskHop === sequence) {
+    continuityInfo.mainTaskHopRecord = { sequence, handoffPath, ...transcript }
+  }
   const safeNormalized = { ...normalized, decisions: [...normalized.decisions, `Old subagent tree stop confirmed. Late child messages are archived by native message id at ${archivePath}; they are not forwarded automatically. The old live root cannot start or resume subagents.`] }
   const markdown = buildHandoffMarkdown({ args: safeNormalized, session, cwd, now, config, state, transcript, preset, subagents, continuity: continuityInfo })
   await writeFile(handoffPath, markdown, { encoding: 'utf8', flag: 'wx' })
   const continuation = buildContinuationPrompt({
     handoffPath,
+    goal: normalized.goal,
+    plan: normalized.plan,
     summary: normalized.summary,
+    completed: normalized.completed,
+    remaining: normalized.remaining,
     nextPrompt: normalized.nextPrompt,
     config,
     subagents,
@@ -1463,6 +1591,8 @@ async function performHandoff(options) {
   const hop = {
     sequence, parentHop: continuity.parentHop, sourceSessionId: session.id,
     createdAt: now.toISOString(), handoffPath, summary: hopSummary(summary), ...transcript,
+    mainTaskHop,
+    ...(normalized.mainTaskNote === undefined ? {} : { mainTaskNote: normalized.mainTaskNote }),
     ...titlePlan,
   }
   await reserveContinuityHop(continuity, hop)

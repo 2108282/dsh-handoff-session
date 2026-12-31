@@ -28,6 +28,13 @@ let persistenceAvailable = true
 const stalePresets = new Set()
 const sessionTitles = new Map([['old-session-1', '交接插件维护']])
 const titleOrder = []
+const baseHandoff = (overrides) => ({
+  goal: 'Complete the fixture task objective.',
+  completed: [],
+  remaining: ['Continue fixture task'],
+  mainTaskHop: 1,
+  ...overrides,
+})
 let titleRenameFails = false
 let titleByteLimit = Infinity
 let drainAction
@@ -497,14 +504,17 @@ try {
 // Exercise the full handoff.
 const result = await tool.execute(
   {
-    goal: 'Ship the session handoff plugin.',
+    goal: 'Ship the session handoff plugin with full task objective, plan, progress, and chain status.',
+    plan: 'Step A: implement host handoff. Step B: verify selftests. Step C: install and smoke-test.',
+    mainTaskHop: 1,
+    mainTaskNote: 'Original user requirements in hop 1.',
     summary: 'Host half is implemented; install and integration verification remain.',
     completed: ['Registered projection, policy section, context block, and tool.'],
     remaining: ['Install the bundle.', 'Run an end-to-end handoff in the desktop app.'],
     decisions: ['Host-only; no Client half in v1.'],
     files: ['index.js` with a backtick inside', 'cordis.patch.yml'],
     verification: ['node --check index.js'],
-    nextPrompt: 'Install the bundle, then start a session and call session_handoff.\n\n```bash\nnode selftest.mjs\n```',
+    nextPrompt: 'Stopped right after finishing the host implementation.\n\n```bash\nnode selftest.mjs\n```',
   },
   {
     agent: { session },
@@ -528,18 +538,29 @@ assert.equal(createdRequest.agentPreset, 'desktop')
 assert.equal(promptedRequest.sessionId, 'new-session-1')
 assert.equal(promptedRequest.mode, 'queue')
 assert.ok(promptedRequest.requestId)
-assert.match(promptedRequest.content[0].text, /先读本轮交接文档，再读任务链索引，各一次/)
-assert.match(promptedRequest.content[0].text, /未变的内容不重复读.*缺具体细节.*grep.*不整份加载转录/)
-for (const text of [result.handoffPath, result.continuity.indexPath, 'Host half is implemented;', 'Install the bundle, then start']) {
-  assert.equal(promptedRequest.content[0].text.split(text).length, 2, `one occurrence: ${text}`)
+const kickoff = promptedRequest.content[0].text
+assert.match(kickoff, /链路状态：第 0001 跳（新任务链首跳，尚无前置链路）/)
+assert.match(kickoff, /主要任务要求所在链路：第 0001 跳（本跳交接文档）（Original user requirements in hop 1\.）/)
+assert.match(kickoff, /先完整读完下方及交接文档中的「任务目标」/)
+assert.match(kickoff, /找到上一轮任务目标停在什么位置/)
+assert.match(kickoff, /不要把旧交接写成规定下一轮必须做什么或不能做什么的指令/)
+assert.doesNotMatch(kickoff, /已读且未变|从首项待办/)
+assert.match(kickoff, /完整方案：/)
+assert.match(kickoff, /Step A: implement host handoff\. Step B: verify selftests\. Step C: install and smoke-test\./)
+assert.match(kickoff, /已完成：/)
+assert.match(kickoff, /未完成：/)
+for (const text of [result.handoffPath, result.continuity.indexPath, 'Host half is implemented;', 'Stopped right after finishing the host implementation.']) {
+  assert.equal(kickoff.split(text).length, 2, `one occurrence: ${text}`)
 }
-assert.match(promptedRequest.content[0].text, /Install the bundle/)
 
 const markdown = await readFile(result.handoffPath, 'utf8')
 assert.match(markdown, /# 会话交接文档/)
 assert.match(markdown, /轮次 \/ 步数: 22 \/ 677/)
+assert.match(markdown, /## 任务目标/)
+assert.match(markdown, /## 完整方案/)
 assert.match(markdown, /## 已完成/)
-assert.match(markdown, /## 继续指令/)
+assert.match(markdown, /## 未完成/)
+assert.match(markdown, /## 衔接位置说明/)
 assert.match(markdown, /## 完整转录/)
 assert.match(markdown, /````text/, 'fence grows past inner backticks')
 
@@ -572,7 +593,7 @@ assert.match(transcript, /selftest: ok/)
 
 // The same old Session is idempotent while the recorded Session is durable.
 const again = await tool.execute(
-  { summary: 'again', nextPrompt: 'again' },
+  baseHandoff({ summary: 'again', nextPrompt: 'again' }),
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(again.status, 'reused')
@@ -581,7 +602,7 @@ assert.deepEqual(again.subagents, { available: false, total: 0, running: 0, inte
 
 // forceNew bypasses reuse even when the recorded Session is still durable.
 const forced = await tool.execute(
-  { summary: 'forced', nextPrompt: 'forced', forceNew: true },
+  baseHandoff({ summary: 'forced', nextPrompt: 'forced', forceNew: true }),
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(forced.status, 'created')
@@ -594,7 +615,7 @@ assert.equal(forced.newSessionId, 'new-session-2')
 persistedSessions.delete('new-session-2')
 assert.ok(liveSessions.has('new-session-2'), 'the stale Session is still live in memory')
 const recreated = await tool.execute(
-  { summary: 'recreated', nextPrompt: 'recreated' },
+  baseHandoff({ summary: 'recreated', nextPrompt: 'recreated' }),
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(recreated.status, 'created')
@@ -606,7 +627,7 @@ assert.match(recreated.message, /stored log is gone/)
 liveSessions.clear()
 persistedSessions.delete('new-session-3')
 const recovered = await tool.execute(
-  { summary: 'recovered', nextPrompt: 'recovered' },
+  baseHandoff({ summary: 'recovered', nextPrompt: 'recovered' }),
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(recovered.status, 'created')
@@ -620,7 +641,7 @@ persistenceAvailable = false
 liveSessions.delete('new-session-4')
 persistedSessions.delete('new-session-4')
 const errorProbe = await tool.execute(
-  { summary: 'error probe', nextPrompt: 'error probe' },
+  baseHandoff({ summary: 'error probe', nextPrompt: 'error probe' }),
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(errorProbe.status, 'created')
@@ -634,7 +655,7 @@ liveSessions.add('new-session-5')
 persistedSessions.delete('new-session-5')
 persistenceAvailable = true
 const statProbe = await tool.execute(
-  { summary: 'stat probe', nextPrompt: 'stat probe' },
+  baseHandoff({ summary: 'stat probe', nextPrompt: 'stat probe' }),
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(statProbe.status, 'created')
@@ -647,7 +668,7 @@ assert.match(statProbe.message, /no stored log/)
 persistedSessions.add('new-session-6')
 persistenceAvailable = false
 const unverified = await tool.execute(
-  { summary: 'unverified', nextPrompt: 'unverified' },
+  baseHandoff({ summary: 'unverified', nextPrompt: 'unverified' }),
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(unverified.status, 'reused')
@@ -656,7 +677,7 @@ assert.equal(unverified.newSessionId, 'new-session-6')
 // A mode chosen in the handoff panel overrides inheritance and is recorded in
 // both the creation request and the handoff document.
 const chosenMode = await tool.execute(
-  { summary: 'chosen mode', nextPrompt: 'chosen mode', forceNew: true, agentPreset: 'ptc' },
+  baseHandoff({ summary: 'chosen mode', nextPrompt: 'chosen mode', forceNew: true, agentPreset: 'ptc' }),
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(chosenMode.status, 'created')
@@ -667,7 +688,7 @@ assert.match(await readFile(chosenMode.handoffPath, 'utf8'), /- Agent 预设: `p
 // A corrupt subagent log is warned about, never fatal: the handoff still lands.
 subagentReadFails = true
 const unreadable = await tool.execute(
-  { summary: 'unreadable subagent', nextPrompt: 'unreadable subagent', forceNew: true },
+  baseHandoff({ summary: 'unreadable subagent', nextPrompt: 'unreadable subagent', forceNew: true }),
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(unreadable.status, 'created')
@@ -678,7 +699,7 @@ subagentReadFails = false
 // creation is retried once with the profile default, and the result says so.
 stalePresets.add('retired')
 const stalePreset = await tool.execute(
-  { summary: 'stale preset', nextPrompt: 'stale preset', forceNew: true, agentPreset: 'retired' },
+  baseHandoff({ summary: 'stale preset', nextPrompt: 'stale preset', forceNew: true, agentPreset: 'retired' }),
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(stalePreset.status, 'created')
@@ -698,7 +719,7 @@ workspaces.push({
   },
 })
 const nestedCwd = await tool.execute(
-  { summary: 'nested cwd', nextPrompt: 'nested cwd', forceNew: true },
+  baseHandoff({ summary: 'nested cwd', nextPrompt: 'nested cwd', forceNew: true }),
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(nestedCwd.status, 'created')
@@ -714,7 +735,7 @@ workspaces.push(
   { id: 'ws-env-owned', defaultEnvironmentId: 'env-same', sessionIds: [session.id] },
 )
 const envWorkspace = await tool.execute(
-  { summary: 'env workspace', nextPrompt: 'env workspace', forceNew: true },
+  baseHandoff({ summary: 'env workspace', nextPrompt: 'env workspace', forceNew: true }),
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(envWorkspace.status, 'created')
@@ -736,7 +757,7 @@ workspaces.push({
   },
 })
 const envSubdir = await tool.execute(
-  { summary: 'env subdir', nextPrompt: 'env subdir', forceNew: true },
+  baseHandoff({ summary: 'env subdir', nextPrompt: 'env subdir', forceNew: true }),
   { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(envSubdir.status, 'created')
@@ -752,24 +773,24 @@ environments.clear()
 subagentAvailable = false
 const chainSource = { ...session, id: 'multi-session-start' }
 const firstChainHop = await tool.execute(
-  {
+  baseHandoff({
     summary: 'Phase one is complete.',
     nextPrompt: 'Continue with phase two.',
     multiSessionTask: { title: '跨阶段升级任务' },
-  },
+  }),
   { agent: { session: chainSource }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(firstChainHop.status, 'created')
 assert.equal(firstChainHop.continuity.sequence, 1)
 assert.ok(firstChainHop.handoffPath.endsWith(join('chains', firstChainHop.continuity.id, '0001-handoff.md')))
 assert.match(promptedRequest.content[0].text, /跨 Session 任务/)
-assert.match(promptedRequest.content[0].text, /第 0001 轮/)
+assert.match(promptedRequest.content[0].text, /链路第 0001 跳/)
 assert.ok(promptedRequest.content[0].text.includes(firstChainHop.continuity.indexPath))
 assert.equal(promptedRequest.content[0].text.includes('@['), false, 'cross-Session continuity uses paths, not @ references')
 
 const secondChainSource = { ...session, id: firstChainHop.newSessionId }
 const secondChainHop = await tool.execute(
-  { summary: 'Phase two is in progress.', nextPrompt: 'Continue with phase three.' },
+  baseHandoff({ summary: 'Phase two is in progress.', nextPrompt: 'Continue with phase three.' }),
   { agent: { session: secondChainSource }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(secondChainHop.status, 'created')
@@ -787,11 +808,11 @@ assert.match(chainIndex, /0002 \| Phase two is in progress\./)
 const secondDocument = await readFile(secondChainHop.handoffPath, 'utf8')
 for (const path of [firstChainHop.handoffPath, firstChainHop.transcriptPath]) {
   assert.ok(chainIndex.includes(path) && secondDocument.includes(path), 'earlier files remain reachable')
-  assert.ok(!promptedRequest.content[0].text.includes(path), 'avoid repeating prior file paths in the prompt')
+  assert.ok(promptedRequest.content[0].text.includes(path), 'mainTaskHop=1 path and transcript remain directly visible in the kickoff prompt')
 }
 assert.equal(promptedRequest.content[0].text.includes('@['), false)
 const repeatedChainHop = await tool.execute(
-  { summary: 'retry', nextPrompt: 'retry' },
+  baseHandoff({ summary: 'retry', nextPrompt: 'retry' }),
   { agent: { session: secondChainSource }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(repeatedChainHop.status, 'reused', 'a repeated handoff in one linked Session remains idempotent')
@@ -806,7 +827,7 @@ await mkdir(legacyDirectory, { recursive: true })
 await writeFile(legacyPath, legacyBody)
 const beforeLegacyCreate = createdCount
 const migratedCall = await tool.execute(
-  { summary: 'Manual handoff after an ordinary legacy handoff.', nextPrompt: 'Continue indexed work.' },
+  baseHandoff({ summary: 'Manual handoff after an ordinary legacy handoff.', nextPrompt: 'Continue indexed work.' }),
   { agent: { session: { ...session, id: 'legacy-B' } }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(createdCount, beforeLegacyCreate + 1)
@@ -823,7 +844,7 @@ assert.equal(migratedManifest.hops[0].summary, '旧阶段')
 const collisionPath = join(legacyDirectory, 'chains', migratedCall.continuity.id, '0003-handoff.md')
 await writeFile(collisionPath, 'original retained file')
 const collisionCall = await tool.execute(
-  { summary: 'Continue the migrated chain.', nextPrompt: 'Next phase.' },
+  baseHandoff({ summary: 'Continue the migrated chain.', nextPrompt: 'Next phase.' }),
   { agent: { session: { ...session, id: migratedCall.newSessionId } }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(collisionCall.continuity.sequence, 3)
@@ -844,7 +865,7 @@ persistedSessions.add('pending-target')
 liveSessions.add('pending-target')
 const beforePendingCreate = createdCount
 const pendingCall = await tool.execute(
-  { summary: 'Recover interrupted handoff.', nextPrompt: 'Resume from the durable handoff.' },
+  baseHandoff({ summary: 'Recover interrupted handoff.', nextPrompt: 'Resume from the durable handoff.' }),
   { agent: { session: { ...session, id: 'pending-source' } }, signal: new AbortController().signal, concludeTurn() {} },
 )
 assert.equal(pendingCall.status, 'reused')
@@ -857,28 +878,28 @@ assert.equal(createdCount, beforePendingCreate, 'recovery must not create anothe
 sessionTitles.set('title-source', '【2026】资料分析复习')
 const titledSource = { ...session, id: 'title-source' }
 const titleExec = source => ({ agent: { session: source }, signal: new AbortController().signal, concludeTurn() {} })
-const titledFirst = await tool.execute({ summary: 'Different summary must not become the visible title.', nextPrompt: 'Continue.' }, titleExec(titledSource))
+const titledFirst = await tool.execute(baseHandoff({ summary: 'Different summary must not become the visible title.', nextPrompt: 'Continue.' }), titleExec(titledSource))
 assert.equal(sessionTitles.get(titledFirst.newSessionId), '【1】【2026】资料分析复习')
-const titledSecond = await tool.execute({ summary: 'Second phase.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: titledFirst.newSessionId }))
+const titledSecond = await tool.execute(baseHandoff({ summary: 'Second phase.', nextPrompt: 'Continue.' }), titleExec({ ...session, id: titledFirst.newSessionId }))
 assert.equal(sessionTitles.get(titledSecond.newSessionId), '【2】【2026】资料分析复习')
 sessionTitles.set(titledSecond.newSessionId, '用户重新命名的任务')
 const beforeRenameRetry = titleOrder.length
-const titleRepeated = await tool.execute({ summary: 'Repeat.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: titledFirst.newSessionId }))
+const titleRepeated = await tool.execute(baseHandoff({ summary: 'Repeat.', nextPrompt: 'Continue.' }), titleExec({ ...session, id: titledFirst.newSessionId }))
 assert.equal(titleRepeated.status, 'reused')
 assert.equal(sessionTitles.get(titledSecond.newSessionId), '用户重新命名的任务')
 assert.equal(titleOrder.length, beforeRenameRetry, 'ordinary reuse must not overwrite a later manual rename')
-const titledThird = await tool.execute({ summary: 'Third phase.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: titledSecond.newSessionId }))
+const titledThird = await tool.execute(baseHandoff({ summary: 'Third phase.', nextPrompt: 'Continue.' }), titleExec({ ...session, id: titledSecond.newSessionId }))
 assert.equal(sessionTitles.get(titledThird.newSessionId), '【3】用户重新命名的任务')
 sessionTitles.set(titledThird.newSessionId, '【3】保留序号后编辑的任务名')
-const titledFourth = await tool.execute({ summary: 'Fourth phase.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: titledThird.newSessionId }))
+const titledFourth = await tool.execute(baseHandoff({ summary: 'Fourth phase.', nextPrompt: 'Continue.' }), titleExec({ ...session, id: titledThird.newSessionId }))
 assert.equal(sessionTitles.get(titledFourth.newSessionId), '【4】保留序号后编辑的任务名')
 
 // Use the original untruncated base on later hops, even if the Host caps UTF-8
 // title bytes. The source title may be read directly from durable title events.
 const longBase = '跨会话标题'.repeat(30)
 titleByteLimit = 60
-const longFirst = await tool.execute({ summary: 'Long title.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: 'long-title-source', snapshotEvents: () => [{ type: 'session/title', data: { title: longBase } }] }))
-const longSecond = await tool.execute({ summary: 'Long title phase two.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: longFirst.newSessionId }))
+const longFirst = await tool.execute(baseHandoff({ summary: 'Long title.', nextPrompt: 'Continue.' }), titleExec({ ...session, id: 'long-title-source', snapshotEvents: () => [{ type: 'session/title', data: { title: longBase } }] }))
+const longSecond = await tool.execute(baseHandoff({ summary: 'Long title phase two.', nextPrompt: 'Continue.' }), titleExec({ ...session, id: longFirst.newSessionId }))
 const longChain = JSON.parse(await readFile(join(legacyDirectory, 'chains', longSecond.continuity.id, 'chain.json'), 'utf8'))
 assert.equal(longChain.hops[1].baseTitle, longBase)
 assert.equal(Buffer.byteLength(sessionTitles.get(longSecond.newSessionId)) <= 60, true)
@@ -889,18 +910,18 @@ titleByteLimit = Infinity
 // repair the title without creating another successor.
 titleRenameFails = true
 const failedTitleSource = { ...session, id: 'failed-title-source' }
-const failedTitle = await tool.execute({ goal: 'Fallback task title', summary: 'A phase.', nextPrompt: 'Continue.' }, titleExec(failedTitleSource))
+const failedTitle = await tool.execute(baseHandoff({ goal: 'Fallback task title', summary: 'A phase.', nextPrompt: 'Continue.' }), titleExec(failedTitleSource))
 assert.equal(failedTitle.status, 'created')
 assert.match(failedTitle.message, /Title warning: Could not apply/)
 const beforeTitleRepair = createdCount
 titleRenameFails = false
-const repairedTitle = await tool.execute({ summary: 'Retry.', nextPrompt: 'Continue.' }, titleExec(failedTitleSource))
+const repairedTitle = await tool.execute(baseHandoff({ summary: 'Retry.', nextPrompt: 'Continue.' }), titleExec(failedTitleSource))
 assert.equal(repairedTitle.status, 'reused')
 assert.equal(createdCount, beforeTitleRepair)
 assert.equal(sessionTitles.get(repairedTitle.newSessionId), '【1】Fallback task title')
 const renameApi = ctx.sessionController.rename
 delete ctx.sessionController.rename
-const noRenameApi = await tool.execute({ summary: 'Compatibility fallback.', nextPrompt: 'Continue.' }, titleExec({ ...session, id: 'no-rename-api' }))
+const noRenameApi = await tool.execute(baseHandoff({ summary: 'Compatibility fallback.', nextPrompt: 'Continue.' }), titleExec({ ...session, id: 'no-rename-api' }))
 assert.equal(noRenameApi.status, 'created')
 assert.match(noRenameApi.message, /Title warning: This DSH build has no Session rename API/)
 ctx.sessionController.rename = renameApi
@@ -919,7 +940,7 @@ subagentAvailable = true
   const deliveries = []
   const source = { session: { ...session, id: 'model-source' }, model: { current: () => sourceChoice } }
   const exec = { ...titleExec(source.session), agent: source }
-  const args = { summary: 'Keep the model.', nextPrompt: 'Continue.' }
+  const args = baseHandoff({ summary: 'Keep the model.', nextPrompt: 'Continue.' })
   ctx.agentPresets = { presetForSession: () => 'minimal' }
   ctx.llm = { async resolveCallConfig(selection) {
     if (selection.provider === 'removed') throw new Error('provider unavailable')
@@ -947,12 +968,12 @@ subagentAvailable = true
     assert.equal(choices.get(first.newSessionId), profileDefault, 'reuse preserves a later user model change')
 
     sourceChoice = { provider: 'original', model: 'next' }
-    await tool.execute({ ...args, agentPreset: 'ptc', forceNew: true }, exec)
+    await tool.execute(baseHandoff({ ...args, agentPreset: 'ptc', forceNew: true }), exec)
     assert.equal(createdRequest.agentPreset, 'ptc')
     assert.deepEqual(deliveries[1], sourceChoice, 'never pin an adapter-supplied effort')
 
     failSelect = true
-    await assert.rejects(tool.execute({ ...args, forceNew: true }, exec), /selection write failed/)
+    await assert.rejects(tool.execute(baseHandoff({ ...args, forceNew: true }), exec), /selection write failed/)
     assert.equal(deliveries.length, 2, 'do not silently continue on the default model')
     const beforeRepair = createdCount
     failSelect = false
@@ -962,7 +983,7 @@ subagentAvailable = true
     assert.deepEqual(deliveries[2], sourceChoice)
 
     failPromptAfterAcceptance = true
-    await assert.rejects(tool.execute({ ...args, forceNew: true }, exec), /continuation prompt was rejected/)
+    await assert.rejects(tool.execute(baseHandoff({ ...args, forceNew: true }), exec), /continuation prompt was rejected/)
     failPromptAfterAcceptance = false
     choices.set(promptedRequest.sessionId, profileDefault)
     await tool.execute(args, exec)
@@ -971,9 +992,9 @@ subagentAvailable = true
 
     sourceChoice = { provider: 'removed', model: 'unavailable' }
     const beforeInvalid = createdCount
-    await assert.rejects(tool.execute({ ...args, forceNew: true }, exec), /provider unavailable/)
+    await assert.rejects(tool.execute(baseHandoff({ ...args, forceNew: true }), exec), /provider unavailable/)
     sourceChoice = { provider: 'original', model: ' ' }
-    await assert.rejects(tool.execute({ ...args, forceNew: true }, exec), /refusing to use the profile default/)
+    await assert.rejects(tool.execute(baseHandoff({ ...args, forceNew: true }), exec), /refusing to use the profile default/)
     assert.equal(createdCount, beforeInvalid)
 
     const fallback = { provider: 'projected', model: 'chosen' }
@@ -1046,7 +1067,7 @@ const enteredDrain = new Promise(resolve => { drainEntered = resolve })
 drainAction = () => new Promise(resolve => { releaseDrain = resolve; drainEntered() })
 const beforeBarrier = createdCount
 const barrierSource = { ...session, id: 'barrier-source' }
-const barrierCall = tool.execute({ summary: 'Wait for all old work.', nextPrompt: 'Continue safely.' }, titleExec(barrierSource))
+const barrierCall = tool.execute(baseHandoff({ summary: 'Wait for all old work.', nextPrompt: 'Continue safely.' }), titleExec(barrierSource))
 await enteredDrain
 assert.equal(createdCount, beforeBarrier)
 releaseDrain()
@@ -1059,10 +1080,10 @@ const lostPromptSource = { ...session, id: 'lost-prompt-source' }
 failPromptAfterAcceptance = true
 const beforeLostPrompt = createdCount
 const beforeDelivery = promptDeliveries
-await assert.rejects(() => tool.execute({ summary: 'Lost prompt receipt.', nextPrompt: 'Exactly once continuation.' }, titleExec(lostPromptSource)), /continuation prompt was rejected/)
+await assert.rejects(() => tool.execute(baseHandoff({ summary: 'Lost prompt receipt.', nextPrompt: 'Exactly once continuation.' }), titleExec(lostPromptSource)), /continuation prompt was rejected/)
 const firstRequestId = promptedRequest.requestId
 failPromptAfterAcceptance = false
-const promptRetry = await tool.execute({ summary: 'Retry receipt.', nextPrompt: 'Do not duplicate the task.' }, titleExec(lostPromptSource))
+const promptRetry = await tool.execute(baseHandoff({ summary: 'Retry receipt.', nextPrompt: 'Do not duplicate the task.' }), titleExec(lostPromptSource))
 assert.equal(promptRetry.status, 'reused')
 assert.equal(createdCount, beforeLostPrompt + 1)
 assert.equal(promptedRequest.requestId, firstRequestId)
@@ -1075,11 +1096,11 @@ liveSessions.delete(promptRetry.newSessionId)
 failPromptAfterAcceptance = true
 const beforeReplacement = createdCount
 const beforeReplacementDelivery = promptDeliveries
-await assert.rejects(() => tool.execute({ summary: 'Replace deleted target.', nextPrompt: 'Replacement continuation.' }, titleExec(lostPromptSource)), /continuation prompt was rejected/)
+await assert.rejects(() => tool.execute(baseHandoff({ summary: 'Replace deleted target.', nextPrompt: 'Replacement continuation.' }), titleExec(lostPromptSource)), /continuation prompt was rejected/)
 const replacementRequestId = promptedRequest.requestId
 assert.notEqual(replacementRequestId, firstRequestId)
 failPromptAfterAcceptance = false
-const replacedPromptRetry = await tool.execute({ summary: 'Retry replacement.', nextPrompt: 'Keep original replacement content.' }, titleExec(lostPromptSource))
+const replacedPromptRetry = await tool.execute(baseHandoff({ summary: 'Retry replacement.', nextPrompt: 'Keep original replacement content.' }), titleExec(lostPromptSource))
 assert.equal(replacedPromptRetry.status, 'reused')
 assert.equal(createdCount, beforeReplacement + 1)
 assert.equal(promptedRequest.requestId, replacementRequestId)
@@ -1096,7 +1117,7 @@ await assert.rejects(() => resolveContinuity(legacyDirectory, 'uncertain-replace
 
 // A committed target without stored continuation text must still be seeded on retry.
 const missingContinuationSource = { ...session, id: 'missing-continuation-source' }
-const missingContinuation = await tool.execute({ summary: 'Initial create.', nextPrompt: 'Initial continuation.' }, titleExec(missingContinuationSource))
+const missingContinuation = await tool.execute(baseHandoff({ summary: 'Initial create.', nextPrompt: 'Initial continuation.' }), titleExec(missingContinuationSource))
 const missingStatePath = admissionPaths(legacyDirectory, missingContinuationSource.id).state
 const missingState = JSON.parse(await readFile(missingStatePath, 'utf8'))
 Object.assign(missingState, { status: 'preparing', phase: 'created', promptAccepted: false })
@@ -1104,7 +1125,7 @@ delete missingState.continuation
 await writeFile(missingStatePath, JSON.stringify(missingState))
 promptedRequest = undefined
 const beforeMissingContinuation = createdCount
-const missingRetry = await tool.execute({ summary: 'Committed create recovery.', nextPrompt: 'Recovered continuation from committed create.' }, titleExec(missingContinuationSource))
+const missingRetry = await tool.execute(baseHandoff({ summary: 'Committed create recovery.', nextPrompt: 'Recovered continuation from committed create.' }), titleExec(missingContinuationSource))
 assert.equal(missingRetry.status, 'reused')
 assert.equal(missingRetry.newSessionId, missingContinuation.newSessionId)
 assert.equal(createdCount, beforeMissingContinuation)
@@ -1115,9 +1136,9 @@ assert.match(promptedRequest.content[0].text, /Recovered continuation from commi
 const failedDrainSource = { ...session, id: 'failed-drain-source' }
 drainAction = async () => { throw new Error('fixture teardown failure') }
 const beforeFailedDrain = createdCount
-await assert.rejects(() => tool.execute({ summary: 'Stop failed.', nextPrompt: 'Must not run.' }, titleExec(failedDrainSource)), /teardown failure/)
+await assert.rejects(() => tool.execute(baseHandoff({ summary: 'Stop failed.', nextPrompt: 'Must not run.' }), titleExec(failedDrainSource)), /teardown failure/)
 drainAction = undefined
-await assert.rejects(() => tool.execute({ summary: 'Retry failed stop.', nextPrompt: 'Must not run.' }, titleExec(failedDrainSource)), /previous native tree teardown failed/)
+await assert.rejects(() => tool.execute(baseHandoff({ summary: 'Retry failed stop.', nextPrompt: 'Must not run.' }), titleExec(failedDrainSource)), /previous native tree teardown failed/)
 assert.equal(createdCount, beforeFailedDrain)
 
 // Read final progress after the barrier, including a child that finishes there.
@@ -1128,7 +1149,7 @@ drainAction = async () => {
     { type: 'turn/end', data: { reason: { kind: 'completed' } } },
   )
 }
-const finalSnapshot = await tool.execute({ summary: 'Final progress.', nextPrompt: 'Read final status.', forceNew: true }, titleExec(session))
+const finalSnapshot = await tool.execute(baseHandoff({ summary: 'Final progress.', nextPrompt: 'Read final status.', forceNew: true }), titleExec(session))
 assert.match(await readFile(finalSnapshot.handoffPath, 'utf8'), /Final parser work finished during drain/)
 assert.doesNotMatch(promptedRequest.content[0].text, /Refactor the parser module/, 'a child completing at the barrier must not be re-dispatched')
 drainAction = undefined
@@ -1156,7 +1177,7 @@ drainAction = undefined
     { type: 'tool/call', data: { name: 'test-tool', arguments: payloads[2] } },
     { type: 'tool/result', data: { message: { content: [{ type: 'text', text: payloads[3] }] } } },
   ] }
-  const args = { summary: 'Test | preview\n<row> ' + '🧭'.repeat(110), nextPrompt: 'Check the exact evidence.' }
+  const args = baseHandoff({ summary: 'Test | preview\n<row> ' + '🧭'.repeat(110), nextPrompt: 'Check the exact evidence.' })
   const exported = await handoff.execute(args, titleExec(source))
   const chainDir = join(legacyDirectory, 'chains', exported.continuity.id)
   const [hop] = JSON.parse(await readFile(join(chainDir, 'chain.json'), 'utf8')).hops
@@ -1177,9 +1198,10 @@ drainAction = undefined
     position = offset
   }
   const prompt = promptedRequest.content[0].text
-  assert.match(prompt, /current handoff, then the chain index, once each/)
-  assert.match(prompt, /Reuse unchanged material.*specific gap.*not whole transcripts/)
-  assert.ok(prompt.includes(args.summary) && prompt.includes(args.nextPrompt))
+  assert.match(prompt, /First read the complete Task goal/)
+  assert.match(prompt, /find where the previous hop left off relative to the task goal/)
+  assert.doesNotMatch(prompt, /Reuse unchanged material|first remaining item/)
+  assert.ok(prompt.includes(args.goal) && prompt.includes(args.summary) && prompt.includes(args.nextPrompt))
   assert.doesNotMatch(prompt, /middle-evidence|output-end|user-end/)
   assert.equal(Array.from(hop.summary).length, 96)
   const index = await readFile(exported.continuity.indexPath, 'utf8')
@@ -1261,7 +1283,7 @@ drainAction = undefined
   assert.ok(warnings.some((line) => /guard/.test(line)), `expected a guard warning, got ${JSON.stringify(warnings)}`)
   await assert.rejects(
     () => compatTool.execute(
-      { summary: 'bare host', nextPrompt: 'bare host' },
+      baseHandoff({ summary: 'bare host', nextPrompt: 'bare host' }),
       { agent: { session }, signal: new AbortController().signal, concludeTurn() {} },
     ),
     /sessionController/,
@@ -1302,6 +1324,57 @@ drainAction = undefined
   const failure = new Error('projection registration failed')
   await assert.rejects(apply({ ...delayed, sessionProjections: { register: async () => { throw failure } } }, {}), error => error === failure)
   assert.equal(consumers, 0, 'registration rejection must propagate before consumers are installed')
+}
+
+// Verify the 5 handoff contract requirements: complete goal, full plan,
+// explicit completed/remaining, goal-first continuation (optional nextPrompt),
+// and chain status + mainTaskHop across multiple hops.
+{
+  const contractSource = { ...session, id: 'contract-hop-1' }
+  const run = (src, args) => tool.execute(args, titleExec(src))
+  await assert.rejects(() => run(contractSource, { summary: 's', completed: [], remaining: [], mainTaskHop: 1 }), /non-empty goal/)
+  await assert.rejects(() => run(contractSource, { goal: 'g', summary: 's', remaining: [], mainTaskHop: 1 }), /requires completed/)
+  await assert.rejects(() => run(contractSource, { goal: 'g', summary: 's', completed: [], mainTaskHop: 1 }), /requires remaining/)
+  await assert.rejects(() => run(contractSource, { goal: 'g', summary: 's', completed: [], remaining: [] }), /requires mainTaskHop/)
+  await assert.rejects(() => run(contractSource, { goal: 'g', summary: 's', completed: [], remaining: [], mainTaskHop: 2 }), /cannot exceed current chain hop/)
+
+  const hop1 = await run(contractSource, {
+    goal: 'Complete feature X with strict scope Y and zero unrelated edits.',
+    plan: '1. Audit target file. 2. Implement fix. 3. Run regression tests.',
+    summary: 'Step 1 complete; ready to implement step 2.',
+    completed: ['Audited target file.'],
+    remaining: ['Implement fix.', 'Run regression tests.'],
+    mainTaskHop: 1,
+    mainTaskNote: 'Turn 1 user requirements and confirmed plan.',
+  })
+  const doc1 = await readFile(hop1.handoffPath, 'utf8')
+  const msg1 = promptedRequest.content[0].text
+  assert.match(doc1, /## 任务目标\n\nComplete feature X with strict scope Y and zero unrelated edits\./)
+  assert.match(doc1, /## 完整方案\n\n1\. Audit target file\. 2\. Implement fix\. 3\. Run regression tests\./)
+  assert.doesNotMatch(doc1, /## 衔接位置说明/, 'omitting optional nextPrompt leaves no empty section')
+  assert.match(msg1, /Complete feature X with strict scope Y/)
+  assert.match(msg1, /完整方案：\n1\. Audit target file\./)
+  assert.doesNotMatch(msg1, /衔接位置说明：/)
+
+  const hop2 = await run({ ...session, id: hop1.newSessionId }, {
+    goal: 'Complete feature X with strict scope Y and zero unrelated edits.',
+    summary: 'Step 2 implemented; tests still pending.',
+    completed: ['Audited target file.', 'Implemented fix.'],
+    remaining: ['Run regression tests.'],
+    mainTaskHop: 1,
+    mainTaskNote: 'Confirmed requirements still live in hop 1.',
+  })
+  const doc2 = await readFile(hop2.handoffPath, 'utf8')
+  const msg2 = promptedRequest.content[0].text
+  const index2 = await readFile(hop2.continuity.indexPath, 'utf8')
+  assert.match(doc2, /链路状态: 第 0002 跳（链内已有 1 跳已完成：0001）；上一跳：第 0001 跳/)
+  assert.ok(doc2.includes('主要任务要求所在链路: 第 0001 跳 — `' + hop1.handoffPath + '`'))
+  assert.match(msg2, /链路状态：第 0002 跳（链内已有 1 跳已完成：0001）；上一跳：第 0001 跳/)
+  assert.match(msg2, /主要任务要求所在链路：第 0001 跳/)
+  assert.ok(msg2.includes(hop1.handoffPath), 'kickoff references exact doc path of earlier mainTaskHop')
+  assert.match(msg2, /找到上一轮任务目标停在什么位置/)
+  assert.match(index2, /主要任务要求所在链路：第 0001 跳/)
+  assert.match(index2, /主要任务要求/)
 }
 
 for (const dispose of cleanup.reverse()) dispose?.()
